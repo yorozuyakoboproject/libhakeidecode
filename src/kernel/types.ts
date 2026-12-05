@@ -95,6 +95,10 @@ export interface ParsedPluginPackage {
   readonly files: Readonly<Record<string, Uint8Array>>;
 }
 
+export interface InstallUrlOptions {
+  readonly expectedHashes?: Readonly<Record<string, string>>;
+}
+
 export interface HostService {
   readonly recoveryMode: boolean;
   list(): PluginInfo[];
@@ -105,7 +109,7 @@ export interface HostService {
   installZip(data: ArrayBuffer | Uint8Array): Promise<PluginInfo>;
   installScript(data: ArrayBuffer | Uint8Array, filename?: string): Promise<PluginInfo>;
   installFile(file: File): Promise<PluginInfo>;
-  installUrl(url: string): Promise<PluginInfo>;
+  installUrl(url: string, options?: InstallUrlOptions): Promise<PluginInfo>;
   uninstall(id: string): Promise<void>;
   selectProvider(service: string, pluginId: string | null): Promise<void>;
   restoreDefaults(): Promise<void>;

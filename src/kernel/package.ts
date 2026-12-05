@@ -1,10 +1,37 @@
 import { readZip } from '../web/zip.js';
 import { isDecoderComponent, isDriverComponent, normalizeRelativePath, validateManifest } from './manifest.js';
-import type { ParsedPluginPackage, PluginManifest, PluginModule } from './types.js';
+import type { InstallUrlOptions, ParsedPluginPackage, PluginManifest, PluginModule } from './types.js';
 
 const MAX_FILES = 256;
 const MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
+
+function normalizeExpectedHashes(input: Readonly<Record<string, string>>): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
+  for (const [rawPath, rawHash] of Object.entries(input)) {
+    const normalizedPath = normalizeRelativePath(rawPath, 'expected hash path');
+    const hash = typeof rawHash === 'string' ? rawHash.trim().toLowerCase() : '';
+    if (!SHA256_PATTERN.test(hash)) {
+      throw new Error(`Invalid SHA-256 hash for plugin file "${normalizedPath}"`);
+    }
+    out[normalizedPath] = hash;
+  }
+  return out;
+}
+
+async function verifySha256(bytes: Uint8Array, expectedHex: string, fileLabel: string): Promise<void> {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error(`Web Crypto API is required to verify SHA-256 checksum for "${fileLabel}"`);
+  }
+  const digest = await crypto.subtle.digest('SHA-256', bytes.slice());
+  const actual = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  if (actual !== expectedHex) {
+    throw new Error(
+      `SHA-256 checksum mismatch for "${fileLabel}" (expected ${expectedHex.slice(0, 12)}…, got ${actual.slice(0, 12)}…)`,
+    );
+  }
+}
 
 function toUint8Array(data: ArrayBuffer | Uint8Array): Uint8Array {
   return data instanceof Uint8Array ? data : new Uint8Array(data);
@@ -130,8 +157,9 @@ function validateRemoteUrl(input: string): URL {
   return url;
 }
 
-export async function parseUrlPackage(input: string): Promise<ParsedPluginPackage> {
+export async function parseUrlPackage(input: string, options?: InstallUrlOptions): Promise<ParsedPluginPackage> {
   const url = validateRemoteUrl(input);
+  const expectedHashes = options?.expectedHashes ? normalizeExpectedHashes(options.expectedHashes) : null;
   const response = await fetch(url.href, { cache: 'no-store' });
   if (!response.ok) throw new Error(`Failed to fetch plugin URL (HTTP ${response.status})`);
   const contentType = response.headers.get('content-type') ?? '';
@@ -142,17 +170,39 @@ export async function parseUrlPackage(input: string): Promise<ParsedPluginPackag
   if (path.endsWith('.js') || path.endsWith('.mjs') || contentType.includes('javascript')) {
     return parseScriptPackage(await response.arrayBuffer(), path.split('/').pop() || 'plugin.js');
   }
-  const manifest = validateManifest(await response.json());
+  const manifestBytes = new Uint8Array(await response.arrayBuffer());
+  if (manifestBytes.byteLength > MAX_TOTAL_BYTES) throw new Error('Plugin package exceeds 32 MiB limit');
+  if (expectedHashes) {
+    const expectedManifestHash = expectedHashes['manifest.json'];
+    if (!expectedManifestHash) throw new Error('Missing expected SHA-256 hash for "manifest.json"');
+    await verifySha256(manifestBytes, expectedManifestHash, 'manifest.json');
+  }
+  let rawManifest: unknown;
+  try {
+    rawManifest = JSON.parse(textDecoder.decode(manifestBytes));
+  } catch {
+    throw new Error('manifest.json contains invalid JSON');
+  }
+  const manifest = validateManifest(rawManifest);
   const paths = [
-    manifest.entry,
-    ...(manifest.workerEntry && manifest.workerEntry !== manifest.entry ? [manifest.workerEntry] : []),
-    ...(manifest.style ? [manifest.style] : []),
-    ...(manifest.assets ?? []),
+    ...new Set(
+      [manifest.entry, manifest.workerEntry, manifest.style, ...(manifest.assets ?? [])].filter(
+        (item): item is string => Boolean(item),
+      ),
+    ),
   ];
+  if (paths.length + 1 > MAX_FILES) throw new Error('Plugin package contains too many files');
+  if (expectedHashes) {
+    for (const rel of paths) {
+      if (!expectedHashes[rel]) {
+        throw new Error(`Missing expected SHA-256 hash for plugin file "${rel}"`);
+      }
+    }
+  }
   const files: Record<string, Uint8Array> = {
-    'manifest.json': new TextEncoder().encode(JSON.stringify(manifest, null, 2)),
+    'manifest.json': manifestBytes,
   };
-  let totalBytes = files['manifest.json']!.byteLength;
+  let totalBytes = manifestBytes.byteLength;
   for (const rel of paths) {
     const fileUrl = new URL(rel, url);
     if (fileUrl.origin !== url.origin) throw new Error(`Cross-origin plugin file is not allowed: ${rel}`);
@@ -161,6 +211,9 @@ export async function parseUrlPackage(input: string): Promise<ParsedPluginPackag
     const bytes = new Uint8Array(await fileResponse.arrayBuffer());
     totalBytes += bytes.byteLength;
     if (totalBytes > MAX_TOTAL_BYTES) throw new Error('Plugin package exceeds 32 MiB limit');
+    if (expectedHashes) {
+      await verifySha256(bytes, expectedHashes[rel]!, rel);
+    }
     files[rel] = bytes;
   }
   return { manifest, files };

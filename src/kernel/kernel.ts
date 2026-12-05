@@ -86,7 +86,7 @@ export class KernelRuntime {
             return this.installParsed(parseScriptPackage(buffer, file.name));
           throw new Error('Unsupported plugin file type. Upload a .zip package or .js/.mjs module.');
         }),
-      installUrl: (url) => this.enqueueResult(() => this.installParsed(parseUrlPackage(url))),
+      installUrl: (url, options) => this.enqueueResult(() => this.installParsed(parseUrlPackage(url, options))),
       uninstall: (id) => this.enqueue(() => this.uninstallPlugin(id)),
       selectProvider: (service, pluginId) => this.enqueue(() => this.changeProvider(service, pluginId)),
       restoreDefaults: () => this.enqueue(() => this.resetDefaults()),

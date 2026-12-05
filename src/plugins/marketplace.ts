@@ -1,4 +1,4 @@
-import { KERNEL_API_VERSION, KERNEL_SCHEMA_VERSION } from '../kernel/manifest.js';
+import { KERNEL_API_VERSION, KERNEL_SCHEMA_VERSION, normalizeRelativePath } from '../kernel/manifest.js';
 import type { HostService, PluginDataStore, PluginInfo, PluginKind } from '../kernel/types.js';
 import { getLocale, t, type Locale } from '../web/i18n.js';
 
@@ -30,6 +30,7 @@ export interface RegistryPluginEntry {
   readonly license?: string;
   readonly packageUrl?: string;
   readonly manifestUrl?: string;
+  readonly files?: Readonly<Record<string, string>>;
   readonly size?: number;
   readonly sha256?: string;
   readonly sourceId: string;
@@ -48,9 +49,14 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
 const VALID_KINDS = new Set<PluginKind>(['core', 'ui', 'decoder', 'driver']);
 const FETCH_TIMEOUT_MS = 20_000;
 
+const LEGACY_OFFICIAL_REGISTRY_URLS = new Set([
+  'https://xizeyoupan.github.io/plugins/hakeidecode/registry.json',
+  'https://cdn.jsdelivr.net/gh/xizeyoupan/plugins@dist/hakeidecode/registry.json',
+]);
+
 export const DEFAULT_OFFICIAL_REGISTRY_URL =
   (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_PLUGIN_REGISTRY_URL?.trim() ||
-  'https://xizeyoupan.github.io/plugins/hakeidecode/registry.json';
+  'https://cdn.jsdelivr.net/gh/yorozuyakoboproject/plugins@dist/hakeidecode/registry.json';
 
 export function defaultRegistrySources(): RegistrySource[] {
   return [
@@ -103,6 +109,23 @@ function resolvePackageLink(input: unknown, baseUrl: string): string | undefined
   }
 }
 
+function parseFileHashes(input: unknown): Readonly<Record<string, string>> | undefined {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const out: Record<string, string> = Object.create(null);
+  let count = 0;
+  for (const [rawPath, rawHash] of Object.entries(input as Record<string, unknown>)) {
+    if (typeof rawHash !== 'string' || !SHA256_PATTERN.test(rawHash.trim())) return undefined;
+    try {
+      const normalized = normalizeRelativePath(rawPath, 'registry file hash path');
+      out[normalized] = rawHash.trim().toLowerCase();
+      count++;
+    } catch {
+      return undefined;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
 export async function loadRegistrySources(data: PluginDataStore): Promise<RegistrySource[]> {
   const defaults = defaultRegistrySources();
   const saved = await data.get<unknown>(SOURCES_STORAGE_KEY);
@@ -115,10 +138,11 @@ export async function loadRegistrySources(data: PluginDataStore): Promise<Regist
     const raw = item as Partial<RegistrySource>;
     if (typeof raw.url !== 'string' || typeof raw.id !== 'string') continue;
     try {
-      const url = validateRegistryUrl(raw.url);
+      const builtin = raw.id === 'official' || Boolean(raw.builtin);
+      const rawUrl = validateRegistryUrl(raw.url);
+      const url = builtin && LEGACY_OFFICIAL_REGISTRY_URLS.has(rawUrl) ? DEFAULT_OFFICIAL_REGISTRY_URL : rawUrl;
       if (seenUrls.has(url)) continue;
       seenUrls.add(url);
-      const builtin = raw.id === 'official' || Boolean(raw.builtin);
       normalized.push({
         id: raw.id,
         label:
@@ -265,6 +289,7 @@ export async function fetchRegistrySource(source: RegistrySource, signal?: Abort
       if (!packageUrl && !manifestUrl) continue;
 
       const tier: RegistryTier = source.builtin ? (rec.tier === 'official' ? 'official' : 'community') : 'custom';
+      const files = parseFileHashes(rec.files);
       const sha256 =
         typeof rec.sha256 === 'string' && SHA256_PATTERN.test(rec.sha256.trim())
           ? rec.sha256.trim().toLowerCase()
@@ -296,6 +321,7 @@ export async function fetchRegistrySource(source: RegistrySource, signal?: Abort
         license: typeof rec.license === 'string' && rec.license.trim() ? rec.license.trim() : undefined,
         packageUrl,
         manifestUrl,
+        ...(files ? { files } : {}),
         size: typeof rec.size === 'number' && Number.isFinite(rec.size) ? rec.size : undefined,
         sha256,
         sourceId: source.id,
@@ -367,5 +393,5 @@ export async function installMarketplacePlugin(host: HostService, entry: Registr
     }
   }
 
-  return host.installUrl(entry.manifestUrl ?? validated);
+  return host.installUrl(entry.manifestUrl ?? validated, entry.files ? { expectedHashes: entry.files } : undefined);
 }
