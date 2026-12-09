@@ -38,8 +38,10 @@ export type AcquisitionRequest =
       sharedSampleBytes?: 1 | 2 | 3 | 4;
       store?: { budgetBytes: number };
       storePort?: MessagePort;
+      ringViewPort?: MessagePort;
     }
   | { type: 'subscribe'; port: MessagePort }
+  | { type: 'subscribe-ring'; port: MessagePort }
   | { type: 'recycle'; buffer: ArrayBuffer }
   | { type: 'stop' };
 export type AcquisitionResponse =
@@ -74,7 +76,9 @@ const scope = globalThis as unknown as Scope;
 const available: ArrayBuffer[] = [];
 let waiter: { resolve(buffer: ArrayBuffer): void; reject(error: unknown): void } | null = null;
 let pendingConsumers: MessagePort[] = [];
+let pendingRingConsumers: MessagePort[] = [];
 let producer: SharedChunkProducer | null = null;
+let activeRolling: RollingCapture | null = null;
 let allocator: SharedChunkAllocator | null = null;
 let started = false;
 const controller = new AbortController();
@@ -88,6 +92,11 @@ scope.onmessage = ({ data }) => {
   if (data.type === 'subscribe') {
     if (producer) producer.addConsumer(data.port);
     else pendingConsumers.push(data.port);
+    return;
+  }
+  if (data.type === 'subscribe-ring') {
+    if (activeRolling) activeRolling.store.addRingConsumer(data.port);
+    else pendingRingConsumers.push(data.port);
     return;
   }
   if (data.type === 'recycle') {
@@ -274,21 +283,26 @@ scope.onmessage = ({ data }) => {
     try {
       const driverReady = ensureWorkerDriver(data.driverId);
       if (data.sharedSampleCount !== undefined) {
-        const { SharedChunkProducer, SharedChunkReader, normalizePackedSamples } = await import('./shared-chunks.js');
+        const { DEFAULT_SHARED_CHUNK_BYTES, SharedChunkProducer, SharedChunkReader, normalizePackedSamples } =
+          await import('./shared-chunks.js');
         let allocatorModulePromise: Promise<typeof import('./shared-chunk-allocator.js')> | null = null;
         let allocatedFirst = false;
+        const ensureAllocator = async (): Promise<SharedChunkAllocator> => {
+          if (allocator) return allocator;
+          allocatorModulePromise ??= import('./shared-chunk-allocator.js');
+          const { SharedChunkAllocator } = await allocatorModulePromise;
+          return (allocator ??= new SharedChunkAllocator());
+        };
         const allocateShared = async (byteLength: number): Promise<SharedArrayBuffer> => {
           if (!allocatedFirst) {
             allocatedFirst = true;
             return new SharedArrayBuffer(byteLength);
           }
-          if (!allocator) {
-            allocatorModulePromise ??= import('./shared-chunk-allocator.js');
-            const { SharedChunkAllocator } = await allocatorModulePromise;
-            allocator = new SharedChunkAllocator();
-          }
-          return allocator.allocate(byteLength);
+          return (await ensureAllocator()).allocate(byteLength);
         };
+        const totalExpectedBytes = data.sharedSampleCount * BigInt(data.sharedSampleBytes ?? 1);
+        const chunkBytesLimit = BigInt(data.sharedChunkBytes ?? DEFAULT_SHARED_CHUNK_BYTES);
+        if (totalExpectedBytes > chunkBytesLimit) void ensureAllocator().catch(() => {});
         let lastProgressAt = -Infinity,
           lastReportedSamples = 0n;
         const reportSharedProgress = (
@@ -323,6 +337,7 @@ scope.onmessage = ({ data }) => {
           onProgress: (bytes, samples, publisher) => reportSharedProgress(bytes, samples, publisher),
         });
         for (const port of pendingConsumers.splice(0)) producer.addConsumer(port);
+        controller.signal.throwIfAborted();
         await Promise.all([producer.prepare(), driverReady]);
         if (data.store) {
           const channel = new MessageChannel();
@@ -374,6 +389,9 @@ scope.onmessage = ({ data }) => {
           BigInt(configuration.sampleCount),
           description.layout === 'channel-arrays',
         );
+        activeRolling = rolling;
+        if (data.ringViewPort) rolling.store.addRingConsumer(data.ringViewPort);
+        for (const port of pendingRingConsumers.splice(0)) rolling.store.addRingConsumer(port);
         storeServer.connect(data.storePort);
       } else if (description.layout === 'multi-rate') {
         if (!budget || !storeServer || !data.storePort)
@@ -454,7 +472,7 @@ scope.onmessage = ({ data }) => {
             scope.postMessage({ type: 'chunk', chunk: result.value, buffer }, [buffer]);
           }
         }
-        if (performance.now() - lastYield >= 8) {
+        if (performance.now() - lastYield >= 12) {
           await yieldWorkerTask();
           controller.signal.throwIfAborted();
           lastYield = performance.now();
@@ -527,6 +545,7 @@ scope.onmessage = ({ data }) => {
       }
       const finalRolling = rolling as RollingCapture | null;
       if (finalRolling && budget) {
+        finalRolling.store.finish(terminal);
         storeServer!.publish();
         scope.postMessage({
           type: 'local-done',

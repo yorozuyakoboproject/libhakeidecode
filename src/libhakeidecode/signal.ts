@@ -59,8 +59,11 @@ export class PackedLogicWindow implements LogicWindow {
   }
   private ensureWords32(): Uint32Array | null {
     if (this.words32 !== undefined) return this.words32;
-    if (this.sampleBytes !== 1 || this.data.length < 16) return (this.words32 = null);
+    if ((this.sampleBytes !== 1 && this.sampleBytes !== 2 && this.sampleBytes !== 4) || this.data.length < 16)
+      return (this.words32 = null);
     const head = (4 - (this.data.byteOffset & 3)) & 3;
+    if (this.sampleBytes === 2 && (head & 1) !== 0) return (this.words32 = null);
+    if (this.sampleBytes === 4 && head !== 0) return (this.words32 = null);
     const wordCount = this.data.byteLength > head ? (this.data.byteLength - head) >>> 2 : 0;
     this.wordHead = head;
     return (this.words32 =
@@ -91,6 +94,15 @@ export class PackedLogicWindow implements LogicWindow {
             const target4 = prevMasked ? mask4 : 0;
             let wordIdx = (cursor - head) >>> 2;
             const wordStop = Math.min(words.length, (end - head) >>> 2);
+            const unrollStop = wordStop - 3;
+            while (
+              wordIdx < unrollStop &&
+              (words[wordIdx]! & mask4) >>> 0 === target4 &&
+              (words[wordIdx + 1]! & mask4) >>> 0 === target4 &&
+              (words[wordIdx + 2]! & mask4) >>> 0 === target4 &&
+              (words[wordIdx + 3]! & mask4) >>> 0 === target4
+            )
+              wordIdx += 4;
             while (wordIdx < wordStop && (words[wordIdx]! & mask4) >>> 0 === target4) wordIdx++;
             cursor = head + (wordIdx << 2);
           }
@@ -101,6 +113,55 @@ export class PackedLogicWindow implements LogicWindow {
         cursor++;
       }
       return end;
+    }
+    if (sampleBytes === 2 && end - cursor >= 8) {
+      const words = this.ensureWords32();
+      if (words) {
+        const headSamples = this.wordHead >>> 1;
+        if (cursor < headSamples) {
+          if ((data[cursor * 2 + bitByte]! & bitMask) !== prevMasked) return cursor;
+          cursor++;
+        }
+        if (((cursor - headSamples) & 1) !== 0 && cursor < end) {
+          if ((data[cursor * 2 + bitByte]! & bitMask) !== prevMasked) return cursor;
+          cursor++;
+        }
+        if (cursor >= headSamples && cursor + 2 <= end) {
+          const singleBit = 1 << this.bit;
+          const mask2 = (singleBit | (singleBit << 16)) >>> 0;
+          const target2 = prevMasked ? mask2 : 0;
+          let wordIdx = (cursor - headSamples) >>> 1;
+          const wordStop = Math.min(words.length, (end - headSamples) >>> 1);
+          const unrollStop = wordStop - 3;
+          while (
+            wordIdx < unrollStop &&
+            (words[wordIdx]! & mask2) >>> 0 === target2 &&
+            (words[wordIdx + 1]! & mask2) >>> 0 === target2 &&
+            (words[wordIdx + 2]! & mask2) >>> 0 === target2 &&
+            (words[wordIdx + 3]! & mask2) >>> 0 === target2
+          )
+            wordIdx += 4;
+          while (wordIdx < wordStop && (words[wordIdx]! & mask2) >>> 0 === target2) wordIdx++;
+          cursor = headSamples + (wordIdx << 1);
+        }
+      }
+    } else if (sampleBytes === 4 && end - cursor >= 8) {
+      const words = this.ensureWords32();
+      if (words) {
+        const singleBit = (1 << this.bit) >>> 0;
+        const target = prevMasked ? singleBit : 0;
+        const wordStop = Math.min(words.length, end);
+        const unrollStop = wordStop - 3;
+        while (
+          cursor < unrollStop &&
+          (words[cursor]! & singleBit) >>> 0 === target &&
+          (words[cursor + 1]! & singleBit) >>> 0 === target &&
+          (words[cursor + 2]! & singleBit) >>> 0 === target &&
+          (words[cursor + 3]! & singleBit) >>> 0 === target
+        )
+          cursor += 4;
+        while (cursor < wordStop && (words[cursor]! & singleBit) >>> 0 === target) cursor++;
+      }
     }
     for (let bytePos = cursor * sampleBytes + bitByte; cursor < end; cursor++, bytePos += sampleBytes) {
       if ((data[bytePos]! & bitMask) !== prevMasked) return cursor;
@@ -283,7 +344,18 @@ export function materializeLogicWindow(window: LogicWindow): ArrayLike<number> {
   if (window.kind === 'values' && window.data && (ArrayBuffer.isView(window.data) || Array.isArray(window.data)))
     return window.data;
   const output = new Uint8Array(window.length);
-  if (window.kind === 'packed' && window.data) {
+  if (window instanceof PackedLogicWindow) {
+    const data = window.data,
+      sampleBytes = window.sampleBytes,
+      bitByte = window.bit >> 3,
+      shift = window.bit & 7;
+    if (sampleBytes === 1) {
+      for (let index = 0; index < output.length; index++) output[index] = (data[index]! >>> shift) & 1;
+    } else {
+      for (let index = 0, pos = bitByte; index < output.length; index++, pos += sampleBytes)
+        output[index] = (data[pos]! >>> shift) & 1;
+    }
+  } else if (window.kind === 'packed' && window.data) {
     for (let index = 0; index < output.length; index++) output[index] = window.at(index) as LogicLevel;
   } else if (window.kind === 'edges') {
     for (let index = 0; index < output.length;) {

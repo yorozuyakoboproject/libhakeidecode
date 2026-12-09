@@ -62,7 +62,6 @@ export class WorkerStoreServer {
     const store = capture.store,
       analog = capture.analogChannels ?? [];
     return {
-      ...('queryDiagnostics' in store ? { queryDiagnostics: store.queryDiagnostics() } : {}),
       ...(capture.sampleOffset === undefined ? {} : { sampleOffset: capture.sampleOffset }),
       channelCount: store.channelCount,
       samplerate: store.samplerate,
@@ -260,11 +259,8 @@ export class WorkerStoreServer {
     }
   }
 
-  private async prepareDigital(capture: StoreCaptureSource, request: DigitalViewRequest): Promise<void> {
-    const result =
-      'prepareDigitalView' in capture.store
-        ? await capture.store.prepareDigitalView(request)
-        : prepareDigitalView(capture.store, request);
+  private prepareDigital(capture: StoreCaptureSource, request: DigitalViewRequest): void {
+    const result = prepareDigitalView(capture.store, request);
     if (!this.port || this.disposed) return;
     const transfer: Transferable[] = [];
     for (const view of result.views)
@@ -433,49 +429,15 @@ export class WorkerStoreServer {
         return;
       }
     }
-    if (edgeIndex === undefined && 'decodeEdges' in store && store.gaps().length === 0) {
-      const channels: Record<string, { initial: 0 | 1; edges: bigint[] }> = {};
-      let remaining = DECODE_EDGE_WINDOW_LIMIT,
-        complete = true;
-      for (const [name, index] of Object.entries(request.channels)) {
-        const edges = store.decodeEdges(index, start, availableEnd, remaining);
-        if (edges === null) {
-          complete = false;
-          break;
-        }
-        remaining -= edges.length;
-        channels[name] = { initial: store.sampleAt(index, start) as 0 | 1, edges: edges.map((edge) => edge + offset) };
-      }
-      if (complete) {
-        port.postMessage({
-          type: 'decode-read-result',
-          id: request.id,
-          kind: 'edges',
-          startSample: absoluteStart,
-          endSample: availableEnd + offset,
-          availableStart: offset,
-          availableEnd: sourceEnd,
-          channels,
-          sampleRate: store.samplerate,
-        } satisfies DecodeReadResponse);
-        return;
-      }
-    }
-    const fastEdges =
-      edgeIndex !== undefined && 'decodeEdges' in store
-        ? store.decodeEdges(edgeIndex, start, availableEnd, Math.min(request.edgeLimit, DECODE_EDGE_WINDOW_LIMIT))
-        : undefined;
     if (
       edgeIndex !== undefined &&
       store.gaps().length === 0 &&
-      (fastEdges !== undefined || ('edgeCount' in store && typeof store.edgeCount === 'function'))
+      'edgeCount' in store &&
+      typeof store.edgeCount === 'function'
     ) {
-      const edgeCount =
-        fastEdges === null
-          ? Infinity
-          : (fastEdges?.length ?? ('edgeCount' in store ? store.edgeCount(edgeIndex, start, availableEnd) : Infinity));
+      const edgeCount = store.edgeCount(edgeIndex, start, availableEnd);
       if (edgeCount <= Math.min(request.edgeLimit, DECODE_EDGE_WINDOW_LIMIT)) {
-        const edges = (fastEdges ?? store.edges(edgeIndex, start, availableEnd)).map((edge) => edge + offset);
+        const edges = store.edges(edgeIndex, start, availableEnd).map((edge) => edge + offset);
         port.postMessage({
           type: 'decode-read-result',
           id: request.id,

@@ -546,6 +546,7 @@ h1 {
 .capture-metrics {
   display: flex;
   gap: 24px;
+  font-variant-numeric: tabular-nums;
 }
 .capture-metrics span {
   display: flex;
@@ -553,12 +554,15 @@ h1 {
   gap: 2px;
   color: var(--text-hint);
   font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 .capture-metrics b {
   color: var(--text);
   font-family: Consolas, 'SFMono-Regular', monospace;
   font-size: 15px;
   font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .wave-panel {
   border: 1px solid var(--border);
@@ -778,6 +782,7 @@ h1 {
   min-width: 0;
   overflow: hidden;
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
 }
 #status-text {
   flex: 1 1 auto;
@@ -785,15 +790,27 @@ h1 {
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
 }
 #memory-status,
 #capture-memory-usage,
 #render-status {
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   font-family: Consolas, 'SFMono-Regular', monospace;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+#memory-status {
+  min-width: 232px;
+}
+#capture-memory-usage {
+  min-width: 316px;
+}
+#render-status {
+  min-width: 104px;
 }
 .statusbar .text-button {
   flex: none;
@@ -804,6 +821,11 @@ h1 {
 @media (max-width: 1080px) {
   #memory-status {
     display: none;
+  }
+  #capture-memory-usage,
+  #render-status {
+    flex: 0 1 auto;
+    min-width: 0;
   }
 }
 .message {
@@ -1349,10 +1371,23 @@ h2 {
 #capture-streams > span {
   flex-shrink: 0;
 }
+.workbench .capture-metrics > span:first-child {
+  min-width: 96px;
+}
+.workbench #capture-streams > span {
+  min-width: 224px;
+}
+.workbench #usb-transfer {
+  min-width: 128px;
+}
 .capture-stream-label {
-  max-width: 220px;
+  max-width: 240px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+#usb-rate-label {
   white-space: nowrap;
 }
 .workbench .capture-metrics b {
@@ -1455,6 +1490,11 @@ h2 {
   .workbench .capture-metrics {
     justify-content: space-between;
     margin-left: 0;
+  }
+  .workbench .capture-metrics > span:first-child,
+  .workbench #capture-streams > span,
+  .workbench #usb-transfer {
+    min-width: 0;
   }
   .workbench > .app-layout {
     flex: none;

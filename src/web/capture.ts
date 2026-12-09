@@ -119,17 +119,21 @@ function capturePlan(
   options: CaptureOptions,
 ) {
   if (typeof Worker === 'undefined') throw new UIError('error.worker');
-  const singlePackedChunk = Math.min(
-    description.chunkSamples,
-    Math.max(16_384, Math.min(262_144, Math.ceil((configuration.sampleRate * 0.01) / 16_384) * 16_384)),
+  const rateChunk = Math.max(
+    16_384,
+    Math.min(1_048_576, Math.ceil((configuration.sampleRate * 0.015) / 16_384) * 16_384),
   );
+  const packedChunk = Math.min(description.chunkSamples, rateChunk);
+  const arrayChunk = Math.min(description.chunkSamples, Math.min(262_144, rateChunk));
   const chunkSamples =
     options.chunkSamples ??
     (options.mode === 'continuous'
-      ? Math.min(description.chunkSamples, 65536)
+      ? description.layout === 'packed-logic'
+        ? packedChunk
+        : arrayChunk
       : description.layout === 'packed-logic' && configuration.sampleCount >= 262_144
-        ? singlePackedChunk
-        : Math.min(description.chunkSamples, configuration.sampleCount < 262_144 ? 16_384 : 65_536));
+        ? packedChunk
+        : Math.min(description.chunkSamples, configuration.sampleCount < 262_144 ? 16_384 : arrayChunk));
   if (!Number.isSafeInteger(chunkSamples) || chunkSamples < 1 || chunkSamples > 2 ** 26)
     throw new RangeError('Invalid acquisition block size');
   if (
@@ -299,8 +303,12 @@ async function captureSharedWorkerSource(
       maxQueued: source.maxQueued,
     },
   };
-  const publish = (notifyProgress: boolean): void => {
+  let lastPublishKey = '';
+  const publish = (notifyProgress: boolean, force = false): void => {
     const samples = source.publishedSamples;
+    const key = `${samples}:${store.length}`;
+    if (!force && !notifyProgress && key === lastPublishKey) return;
+    lastPublishKey = key;
     const analogMetadata = source.captureStore?.analogMetadata;
     for (const [index, analog] of (capture.analogChannels ?? []).entries())
       analog.name = analogMetadata?.[index]?.name ?? analog.name;
@@ -324,12 +332,19 @@ async function captureSharedWorkerSource(
   source.onSharedProgress = () => publish(true);
   if (source.captureStore) source.onLocalProgress = () => publish(true);
   store.onProgress = () => publish(false);
-  publish(false);
+  publish(false, true);
   try {
     await source.waitForCompletion();
+    if (source.publishedSamples === 0n && !source.errorValue) {
+      if (signal?.aborted) signal.throwIfAborted();
+      if (options.stopSignal?.aborted) options.stopSignal.throwIfAborted();
+    }
     const stored = await store.finishStorage();
     const local = source.localResult;
-    if (source.captureStore && !local) throw new Error(source.errorMessage ?? 'Analog storage returned no result');
+    if (source.captureStore && !local) {
+      if (options.stopSignal?.aborted && !source.errorValue) options.stopSignal.throwIfAborted();
+      throw new Error(source.errorMessage ?? 'Analog storage returned no result');
+    }
     diagnostics.sharedStorage = stored.metrics;
     if (signal?.aborted) signal.throwIfAborted();
     if (options.stopSignal?.aborted) stopReason = 'stopped';
@@ -339,6 +354,7 @@ async function captureSharedWorkerSource(
     } else if (stored.state === 'stopped') stopReason = 'stopped';
     if (stored.length === 0n) {
       store.dispose();
+      if (options.stopSignal?.aborted && !source.errorValue) options.stopSignal.throwIfAborted();
       throw source.errorValue ?? new Error(detail ?? 'Device returned no samples');
     }
     if (stopReason === 'complete' && (source.publishedSamples !== targetSamples || stored.length !== targetSamples)) {
@@ -450,13 +466,19 @@ async function captureLocalWorkerSource(
     await source.waitForCompletion();
     const result = source.localResult;
     if (signal?.aborted) signal.throwIfAborted();
-    if (!result) throw new Error(source.errorMessage ?? 'Acquisition Worker returned no capture result');
+    if (!result) {
+      if (options.stopSignal?.aborted && !source.errorValue) options.stopSignal.throwIfAborted();
+      throw new Error(source.errorMessage ?? 'Acquisition Worker returned no capture result');
+    }
     if (options.stopSignal?.aborted && result.stopReason !== 'error') stopReason = 'stopped';
     else if (source.errorMessage || result.stopReason === 'error') {
       detail = source.errorMessage ?? result.error ?? 'Capture storage Worker failed';
       stopReason = /allocation|out of memory|memory limit/i.test(detail) ? 'allocation-failed' : 'error';
     } else if (result.stopReason === 'stopped') stopReason = 'stopped';
-    if (result.length === 0n) throw source.errorValue ?? new Error(detail ?? 'Device returned no samples');
+    if (result.length === 0n) {
+      if (options.stopSignal?.aborted && !source.errorValue) options.stopSignal.throwIfAborted();
+      throw source.errorValue ?? new Error(detail ?? 'Device returned no samples');
+    }
     if (stopReason === 'complete' && result.length !== targetSamples) {
       stopReason = 'error';
       detail = `Capture ended at ${result.length} of ${targetSamples} samples`;

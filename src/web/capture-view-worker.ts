@@ -3,6 +3,7 @@ import {
   SharedChunkReader,
   SHARED_SUMMARY_GROUP_SAMPLES,
   type LogicSampleBytes,
+  type SharedChunkView,
 } from './shared-chunks.js';
 
 type Scope = {
@@ -11,7 +12,7 @@ type Scope = {
 };
 const scope = globalThis as unknown as Scope;
 const PAGE_GROUPS = 65_536;
-const RECORD_BYTES = 16;
+const RECORD_BYTES = 8;
 const SUMMARY_FOLD_FACTORS = [32, 16, 32] as const;
 const MAX_SAFE_SAMPLE = BigInt(Number.MAX_SAFE_INTEGER);
 
@@ -67,8 +68,9 @@ type ViewResponse =
 
 type SummaryPage = { buffer: ArrayBuffer; view: Uint32Array };
 type SummaryLevel = { groupSamples: number; foldFactor: number; pages: Map<number, SummaryPage>; count: number };
-type SummaryFold = { count: number; ones: number; zeros: number; first: number; last: number };
-type RangeState = { low: number; high: number; edge: number; previous: number };
+type SummaryFold = { count: number; ones: number; zeros: number };
+type MaskAcc = { ones: number; zeros: number };
+type ChunkCursor = { view: SharedChunkView | null; start: number; end: number };
 type ViewSession = {
   reader: SharedChunkReader;
   channelCount: number;
@@ -77,8 +79,6 @@ type ViewSession = {
   groupCount: number;
   ones: number;
   zeros: number;
-  first: number;
-  last: number;
   levels: SummaryLevel[];
   folds: SummaryFold[];
   summaryBytes: number;
@@ -109,7 +109,7 @@ function maskFor(channel: number): number {
 }
 function pageFor(s: ViewSession, level: number, group: number): Uint32Array {
   const pages = s.levels[level]!.pages,
-    pageIndex = Math.floor(group / PAGE_GROUPS),
+    pageIndex = group >>> 16,
     existing = pages.get(pageIndex);
   if (existing) return existing.view;
   const buffer = new ArrayBuffer(PAGE_GROUPS * RECORD_BYTES),
@@ -118,50 +118,31 @@ function pageFor(s: ViewSession, level: number, group: number): Uint32Array {
   s.summaryBytes += buffer.byteLength;
   return view;
 }
-function writeRecord(
-  s: ViewSession,
-  level: number,
-  group: number,
-  ones: number,
-  zeros: number,
-  first: number,
-  last: number,
-): void {
+function writeRecord(s: ViewSession, level: number, group: number, ones: number, zeros: number): void {
   const page = pageFor(s, level, group),
-    offset = (group % PAGE_GROUPS) * 4;
-  page[offset] = ones;
-  page[offset + 1] = zeros;
-  page[offset + 2] = first;
-  page[offset + 3] = last;
+    offset = (group & 0xffff) << 1;
+  page[offset] = ones >>> 0;
+  page[offset + 1] = zeros >>> 0;
 }
-function foldRecord(s: ViewSession, level: number, ones: number, zeros: number, first: number, last: number): void {
+function foldRecord(s: ViewSession, level: number, ones: number, zeros: number): void {
   if (level >= s.levels.length) return;
   const fold = s.folds[level]!;
   if (!fold.count) {
-    fold.first = first;
     fold.ones = 0;
     fold.zeros = 0;
   }
-  fold.ones |= ones;
-  fold.zeros |= zeros;
-  fold.last = last;
+  fold.ones = (fold.ones | ones) >>> 0;
+  fold.zeros = (fold.zeros | zeros) >>> 0;
   fold.count++;
   if (fold.count !== s.levels[level]!.foldFactor) return;
-  writeLevelRecord(s, level, fold.ones, fold.zeros, fold.first, fold.last);
+  writeLevelRecord(s, level, fold.ones, fold.zeros);
   fold.count = 0;
 }
-function writeLevelRecord(
-  s: ViewSession,
-  level: number,
-  ones: number,
-  zeros: number,
-  first: number,
-  last: number,
-): void {
+function writeLevelRecord(s: ViewSession, level: number, ones: number, zeros: number): void {
   const target = s.levels[level]!;
-  writeRecord(s, level, target.count, ones, zeros, first, last);
+  writeRecord(s, level, target.count, ones, zeros);
   target.count++;
-  foldRecord(s, level + 1, ones, zeros, first, last);
+  foldRecord(s, level + 1, ones, zeros);
 }
 function createLevels(): SummaryLevel[] {
   let groupSamples = SHARED_SUMMARY_GROUP_SAMPLES;
@@ -181,18 +162,16 @@ function report(s: ViewSession, force = false): void {
   }
 }
 function completeSummaryGroup(s: ViewSession): void {
-  writeLevelRecord(s, 0, s.ones, s.zeros, s.first, s.last);
+  writeLevelRecord(s, 0, s.ones, s.zeros);
   s.groupCount = 0;
 }
 function processPart8(s: ViewSession, data: Uint8Array, count: number): void {
-  const words =
-    data.byteOffset % 4 === 0 ? new Uint32Array(data.buffer, data.byteOffset, Math.floor(data.byteLength / 4)) : null;
+  const words = data.byteOffset % 4 === 0 ? new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2) : null;
   let index = 0;
   while (index < count) {
     const span = Math.min(count - index, SHARED_SUMMARY_GROUP_SAMPLES - s.groupCount),
       end = index + span;
     if (!s.groupCount) {
-      s.first = data[index]!;
       s.ones = 0;
       s.zeros = 0;
     }
@@ -203,64 +182,113 @@ function processPart8(s: ViewSession, data: Uint8Array, count: number): void {
       while (at < end && (at & 3) !== 0) {
         const value = data[at++]!;
         ones |= value;
-        zeros |= ~value;
+        zeros |= ~value & 0xff;
       }
       const wordEnd = end >>> 2;
-      for (let word = at >>> 2; word < wordEnd; word++) {
-        const value = words[word]!;
-        ones |= value;
-        zeros |= ~value;
+      let word = at >>> 2;
+      if (word < wordEnd) {
+        let wOr = 0,
+          wAnd = -1;
+        const unrollEnd = wordEnd - 3;
+        while (word < unrollEnd) {
+          const w0 = words[word]!,
+            w1 = words[word + 1]!,
+            w2 = words[word + 2]!,
+            w3 = words[word + 3]!;
+          wOr |= w0 | w1 | w2 | w3;
+          wAnd &= w0 & w1 & w2 & w3;
+          word += 4;
+        }
+        while (word < wordEnd) {
+          const w = words[word++]!;
+          wOr |= w;
+          wAnd &= w;
+        }
+        wOr |= wOr >>> 16;
+        wOr |= wOr >>> 8;
+        wAnd &= wAnd >>> 16;
+        wAnd &= wAnd >>> 8;
+        ones |= wOr & 0xff;
+        zeros |= ~wAnd & 0xff;
+        at = wordEnd << 2;
       }
-      at = wordEnd << 2;
     }
     while (at < end) {
       const value = data[at++]!;
       ones |= value;
-      zeros |= ~value;
+      zeros |= ~value & 0xff;
     }
     s.ones = ones;
     s.zeros = zeros;
-    s.last = data[end - 1]!;
     s.groupCount += span;
     index = end;
     if (s.groupCount === SHARED_SUMMARY_GROUP_SAMPLES) completeSummaryGroup(s);
   }
 }
 function processPart16(s: ViewSession, data: Uint8Array, count: number): void {
-  const values = data.byteOffset % 2 === 0 ? new Uint16Array(data.buffer, data.byteOffset, count) : null;
+  const words = data.byteOffset % 4 === 0 ? new Uint32Array(data.buffer, data.byteOffset, data.byteLength >>> 2) : null;
+  const shorts = data.byteOffset % 2 === 0 ? new Uint16Array(data.buffer, data.byteOffset, count) : null;
   let index = 0;
   while (index < count) {
     const span = Math.min(count - index, SHARED_SUMMARY_GROUP_SAMPLES - s.groupCount),
       end = index + span;
+    if (!s.groupCount) {
+      s.ones = 0;
+      s.zeros = 0;
+    }
     let ones = s.ones,
       zeros = s.zeros,
-      first = s.first,
-      last = s.last;
-    if (!s.groupCount) {
-      first = values ? values[index]! : data[index * 2]! | (data[index * 2 + 1]! << 8);
-      ones = 0;
-      zeros = 0;
-    }
-    if (values) {
-      for (let at = index; at < end; at++) {
-        const value = values[at]!;
+      at = index;
+    if (words && shorts) {
+      if (at < end && (at & 1) !== 0) {
+        const value = shorts[at++]!;
         ones |= value;
-        zeros |= ~value;
+        zeros |= ~value & 0xffff;
       }
-      last = values[end - 1]!;
+      const wordEnd = end >>> 1;
+      let word = at >>> 1;
+      if (word < wordEnd) {
+        let wOr = 0,
+          wAnd = -1;
+        const unrollEnd = wordEnd - 3;
+        while (word < unrollEnd) {
+          const w0 = words[word]!,
+            w1 = words[word + 1]!,
+            w2 = words[word + 2]!,
+            w3 = words[word + 3]!;
+          wOr |= w0 | w1 | w2 | w3;
+          wAnd &= w0 & w1 & w2 & w3;
+          word += 4;
+        }
+        while (word < wordEnd) {
+          const w = words[word++]!;
+          wOr |= w;
+          wAnd &= w;
+        }
+        ones |= (wOr | (wOr >>> 16)) & 0xffff;
+        zeros |= ~(wAnd & (wAnd >>> 16)) & 0xffff;
+        at = wordEnd << 1;
+      }
+      while (at < end) {
+        const value = shorts[at++]!;
+        ones |= value;
+        zeros |= ~value & 0xffff;
+      }
+    } else if (shorts) {
+      for (; at < end; at++) {
+        const value = shorts[at]!;
+        ones |= value;
+        zeros |= ~value & 0xffff;
+      }
     } else {
-      for (let at = index; at < end; at++) {
+      for (; at < end; at++) {
         const value = data[at * 2]! | (data[at * 2 + 1]! << 8);
         ones |= value;
-        zeros |= ~value;
+        zeros |= ~value & 0xffff;
       }
-      const offset = (end - 1) * 2;
-      last = data[offset]! | (data[offset + 1]! << 8);
     }
-    s.first = first;
     s.ones = ones;
     s.zeros = zeros;
-    s.last = last;
     s.groupCount += span;
     index = end;
     if (s.groupCount === SHARED_SUMMARY_GROUP_SAMPLES) completeSummaryGroup(s);
@@ -271,71 +299,67 @@ function processPart24(s: ViewSession, data: Uint8Array, count: number): void {
   while (index < count) {
     const span = Math.min(count - index, SHARED_SUMMARY_GROUP_SAMPLES - s.groupCount),
       end = index + span;
-    let ones = s.ones,
-      zeros = s.zeros,
-      first = s.first,
-      last = s.last;
     if (!s.groupCount) {
-      const offset = index * 3;
-      first = data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16);
-      ones = 0;
-      zeros = 0;
+      s.ones = 0;
+      s.zeros = 0;
     }
+    let ones = s.ones,
+      zeros = s.zeros;
     for (let at = index, offset = index * 3; at < end; at++, offset += 3) {
       const value = data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16);
       ones |= value;
-      zeros |= ~value;
-      last = value;
+      zeros |= ~value & 0xffffff;
     }
-    s.first = first;
     s.ones = ones;
     s.zeros = zeros;
-    s.last = last;
     s.groupCount += span;
     index = end;
     if (s.groupCount === SHARED_SUMMARY_GROUP_SAMPLES) completeSummaryGroup(s);
   }
 }
 function processPart32(s: ViewSession, data: Uint8Array, count: number): void {
-  const values = data.byteOffset % 4 === 0 ? new Uint32Array(data.buffer, data.byteOffset, count) : null;
+  const words = data.byteOffset % 4 === 0 ? new Uint32Array(data.buffer, data.byteOffset, count) : null;
   let index = 0;
   while (index < count) {
     const span = Math.min(count - index, SHARED_SUMMARY_GROUP_SAMPLES - s.groupCount),
       end = index + span;
-    let ones = s.ones,
-      zeros = s.zeros,
-      first = s.first,
-      last = s.last;
     if (!s.groupCount) {
-      const offset = index * 4;
-      first = values
-        ? values[index]!
-        : (data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16) | (data[offset + 3]! << 24)) >>> 0;
-      ones = 0;
-      zeros = 0;
+      s.ones = 0;
+      s.zeros = 0;
     }
-    if (values) {
-      for (let at = index; at < end; at++) {
-        const value = values[at]!;
-        ones |= value;
-        zeros |= ~value;
+    let ones = s.ones,
+      zeros = s.zeros;
+    if (words) {
+      let wOr = 0,
+        wAnd = -1,
+        at = index;
+      const unrollEnd = end - 3;
+      while (at < unrollEnd) {
+        const w0 = words[at]!,
+          w1 = words[at + 1]!,
+          w2 = words[at + 2]!,
+          w3 = words[at + 3]!;
+        wOr |= w0 | w1 | w2 | w3;
+        wAnd &= w0 & w1 & w2 & w3;
+        at += 4;
       }
-      last = values[end - 1]!;
+      while (at < end) {
+        const w = words[at++]!;
+        wOr |= w;
+        wAnd &= w;
+      }
+      ones = (ones | wOr) >>> 0;
+      zeros = (zeros | ~wAnd) >>> 0;
     } else {
-      for (let at = index; at < end; at++) {
-        const offset = at * 4,
-          value =
-            (data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16) | (data[offset + 3]! << 24)) >>> 0;
-        ones |= value;
-        zeros |= ~value;
+      for (let at = index, offset = index * 4; at < end; at++, offset += 4) {
+        const value =
+          (data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16) | (data[offset + 3]! << 24)) >>> 0;
+        ones = (ones | value) >>> 0;
+        zeros = (zeros | ~value) >>> 0;
       }
-      const offset = (end - 1) * 4;
-      last = (data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16) | (data[offset + 3]! << 24)) >>> 0;
     }
-    s.first = first;
     s.ones = ones;
     s.zeros = zeros;
-    s.last = last;
     s.groupCount += span;
     index = end;
     if (s.groupCount === SHARED_SUMMARY_GROUP_SAMPLES) completeSummaryGroup(s);
@@ -349,234 +373,355 @@ function processPart(s: ViewSession, data: Uint8Array): void {
   else if (s.bytesPerSample === 3) processPart24(s, data, count);
   else processPart32(s, data, count);
   s.length += BigInt(count);
-  if (s.groupCount) writeRecord(s, 0, s.levels[0]!.count, s.ones, s.zeros, s.first, s.last);
+  if (s.groupCount) writeRecord(s, 0, s.levels[0]!.count, s.ones, s.zeros);
   report(s);
 }
-function recordAt(s: ViewSession, level: number, group: number): [number, number, number, number] | null {
-  if (group < 0 || group >= s.levels[level]!.count) return null;
-  const page = s.levels[level]!.pages.get(Math.floor(group / PAGE_GROUPS));
-  if (!page) return null;
-  const offset = (group % PAGE_GROUPS) * 4;
-  return [page.view[offset]!, page.view[offset + 1]!, page.view[offset + 2]!, page.view[offset + 3]!];
+
+function seekCursor(s: ViewSession, cur: ChunkCursor, pos: number): SharedChunkView {
+  if (cur.view && pos >= cur.start && pos < cur.end) return cur.view;
+  const loc = s.reader.getChunkAt(BigInt(pos));
+  if (!loc) throw new Error(`Shared sample ${pos} is not committed`);
+  cur.view = loc.view;
+  cur.start = Number(loc.view.chunk.startSample);
+  cur.end = cur.start + loc.committed;
+  return loc.view;
 }
-function sampleAt(s: ViewSession, position: bigint): number {
-  const value = s.reader.readSample(position);
-  if (value === null) throw new Error(`Shared sample ${position} is not committed`);
+function readSampleNum(s: ViewSession, cur: ChunkCursor, pos: number): number {
+  const view = seekCursor(s, cur, pos);
+  const off = pos - cur.start;
+  const width = s.bytesPerSample;
+  if (width === 1) return view.bytes[off]!;
+  if (width === 2) return view.shorts16[off]!;
+  if (width === 4) return view.words32[off]! >>> 0;
+  const bOff = off * 3;
+  return (view.bytes[bOff]! | (view.bytes[bOff + 1]! << 8) | (view.bytes[bOff + 2]! << 16)) >>> 0;
+}
+function readSampleBig(s: ViewSession, pos: bigint): number {
+  const value = s.reader.readSample(pos);
+  if (value === null) throw new Error(`Shared sample ${pos} is not committed`);
   return value;
 }
-function exactPoints(data: Uint8Array, bit: number, bytesPerSample: LogicSampleBytes): Uint8Array {
-  const samples = data.length / bytesPerSample,
-    points = new Uint8Array(samples);
-  if (bytesPerSample === 1) {
-    for (let index = 0; index < samples; index++) points[index] = (data[index]! & bit) !== 0 ? 1 : 0;
-  } else if (bytesPerSample === 2 && data.byteOffset % 2 === 0) {
-    const values = new Uint16Array(data.buffer, data.byteOffset, samples);
-    for (let index = 0; index < samples; index++) points[index] = (values[index]! & bit) !== 0 ? 1 : 0;
-  } else if (bytesPerSample === 2) {
-    for (let index = 0, offset = 0; index < samples; index++, offset += 2)
-      points[index] = ((data[offset]! | (data[offset + 1]! << 8)) & bit) !== 0 ? 1 : 0;
-  } else if (bytesPerSample === 3) {
-    for (let index = 0, offset = 0; index < samples; index++, offset += 3)
-      points[index] = ((data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16)) & bit) !== 0 ? 1 : 0;
-  } else if (data.byteOffset % 4 === 0) {
-    const values = new Uint32Array(data.buffer, data.byteOffset, samples);
-    for (let index = 0; index < samples; index++) points[index] = (values[index]! & bit) !== 0 ? 1 : 0;
+
+function scanChunkSliceMask(
+  view: SharedChunkView,
+  width: LogicSampleBytes,
+  off: number,
+  offEnd: number,
+  out: MaskAcc,
+): void {
+  if (width === 1) {
+    const bytes = view.bytes,
+      words = view.words32;
+    let ones = out.ones,
+      zeros = out.zeros,
+      at = off;
+    while (at < offEnd && (at & 3) !== 0) {
+      const v = bytes[at++]!;
+      ones |= v;
+      zeros |= ~v & 0xff;
+    }
+    const wordEnd = offEnd >>> 2;
+    let word = at >>> 2;
+    if (word < wordEnd) {
+      let wOr = 0,
+        wAnd = -1;
+      const unrollEnd = wordEnd - 3;
+      while (word < unrollEnd) {
+        const w0 = words[word]!,
+          w1 = words[word + 1]!,
+          w2 = words[word + 2]!,
+          w3 = words[word + 3]!;
+        wOr |= w0 | w1 | w2 | w3;
+        wAnd &= w0 & w1 & w2 & w3;
+        word += 4;
+      }
+      while (word < wordEnd) {
+        const w = words[word++]!;
+        wOr |= w;
+        wAnd &= w;
+      }
+      wOr |= wOr >>> 16;
+      wOr |= wOr >>> 8;
+      wAnd &= wAnd >>> 16;
+      wAnd &= wAnd >>> 8;
+      ones |= wOr & 0xff;
+      zeros |= ~wAnd & 0xff;
+      at = wordEnd << 2;
+    }
+    while (at < offEnd) {
+      const v = bytes[at++]!;
+      ones |= v;
+      zeros |= ~v & 0xff;
+    }
+    out.ones = ones;
+    out.zeros = zeros;
+  } else if (width === 2) {
+    const shorts = view.shorts16,
+      words = view.words32;
+    let ones = out.ones,
+      zeros = out.zeros,
+      at = off;
+    if (at < offEnd && (at & 1) !== 0) {
+      const v = shorts[at++]!;
+      ones |= v;
+      zeros |= ~v & 0xffff;
+    }
+    const wordEnd = offEnd >>> 1;
+    let word = at >>> 1;
+    if (word < wordEnd) {
+      let wOr = 0,
+        wAnd = -1;
+      const unrollEnd = wordEnd - 3;
+      while (word < unrollEnd) {
+        const w0 = words[word]!,
+          w1 = words[word + 1]!,
+          w2 = words[word + 2]!,
+          w3 = words[word + 3]!;
+        wOr |= w0 | w1 | w2 | w3;
+        wAnd &= w0 & w1 & w2 & w3;
+        word += 4;
+      }
+      while (word < wordEnd) {
+        const w = words[word++]!;
+        wOr |= w;
+        wAnd &= w;
+      }
+      ones |= (wOr | (wOr >>> 16)) & 0xffff;
+      zeros |= ~(wAnd & (wAnd >>> 16)) & 0xffff;
+      at = wordEnd << 1;
+    }
+    while (at < offEnd) {
+      const v = shorts[at++]!;
+      ones |= v;
+      zeros |= ~v & 0xffff;
+    }
+    out.ones = ones;
+    out.zeros = zeros;
+  } else if (width === 4) {
+    const words = view.words32;
+    let wOr = 0,
+      wAnd = -1,
+      at = off;
+    const unrollEnd = offEnd - 3;
+    while (at < unrollEnd) {
+      const w0 = words[at]!,
+        w1 = words[at + 1]!,
+        w2 = words[at + 2]!,
+        w3 = words[at + 3]!;
+      wOr |= w0 | w1 | w2 | w3;
+      wAnd &= w0 & w1 & w2 & w3;
+      at += 4;
+    }
+    while (at < offEnd) {
+      const w = words[at++]!;
+      wOr |= w;
+      wAnd &= w;
+    }
+    out.ones = (out.ones | wOr) >>> 0;
+    out.zeros = (out.zeros | ~wAnd) >>> 0;
   } else {
-    for (let index = 0, offset = 0; index < samples; index++, offset += 4)
-      points[index] =
-        ((data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16) | (data[offset + 3]! << 24)) & bit) !== 0
-          ? 1
-          : 0;
-  }
-  return points;
-}
-function alignUp(position: bigint, step: bigint): bigint {
-  const remainder = position % step;
-  return remainder ? position + step - remainder : position;
-}
-function addSample(s: ViewSession, state: RangeState, bit: number, position: bigint): void {
-  const level = sampleAt(s, position) & bit ? 1 : 0;
-  if (level) state.high = 1;
-  else state.low = 0;
-  if (level !== state.previous) state.edge = 1;
-  state.previous = level;
-}
-function addRecord(state: RangeState, record: [number, number, number, number], bit: number): void {
-  const ones = (record[0] & bit) !== 0,
-    zeros = (record[1] & bit) !== 0,
-    first = (record[2] & bit) !== 0 ? 1 : 0;
-  if (first !== state.previous) state.edge = 1;
-  if (ones) state.high = 1;
-  if (zeros) state.low = 0;
-  if (ones && zeros) state.edge = 1;
-  state.previous = (record[3] & bit) !== 0 ? 1 : 0;
-}
-function scanRange(s: ViewSession, state: RangeState, bit: number, start: bigint, end: bigint, level: number): void {
-  if (start >= end) return;
-  const stepSamples = s.levels[level]!.groupSamples,
-    step = BigInt(stepSamples),
-    aligned = alignUp(start, step);
-  if (level > 0) {
-    if (aligned > start) {
-      const edgeEnd = aligned < end ? aligned : end;
-      scanRange(s, state, bit, start, edgeEnd, level - 1);
-      start = edgeEnd;
+    const bytes = view.bytes;
+    let ones = out.ones,
+      zeros = out.zeros;
+    for (let i = off, bOff = off * 3; i < offEnd; i++, bOff += 3) {
+      const v = bytes[bOff]! | (bytes[bOff + 1]! << 8) | (bytes[bOff + 2]! << 16);
+      ones |= v;
+      zeros |= ~v & 0xffffff;
     }
-    while (start + step <= end) {
-      const record = recordAt(s, level, Number(start / step));
-      if (!record) break;
-      addRecord(state, record, bit);
-      start += step;
-    }
-    if (start < end) scanRange(s, state, bit, start, end, level - 1);
-    return;
+    out.ones = ones;
+    out.zeros = zeros;
   }
-  if (aligned > start) {
-    const edgeEnd = aligned < end ? aligned : end;
-    while (start < edgeEnd) addSample(s, state, bit, start++);
-  }
-  while (start + step <= end) {
-    const record = recordAt(s, 0, Number(start / step));
-    if (!record) break;
-    addRecord(state, record, bit);
-    start += step;
-  }
-  while (start < end) addSample(s, state, bit, start++);
 }
-function rangeState(
-  s: ViewSession,
-  channel: number,
-  start: bigint,
-  end: bigint,
-): { low: number; high: number; edge: number } {
-  const bit = maskFor(channel),
-    state: RangeState = {
-      low: 1,
-      high: 0,
-      edge: 0,
-      previous: start > 0n ? (sampleAt(s, start - 1n) & bit ? 1 : 0) : 0,
-    };
-  let level = s.levels.length - 1;
-  while (level > 0 && !s.levels[level]!.count) level--;
-  scanRange(s, state, bit, start, end, level);
-  return { low: state.low, high: state.high, edge: state.edge };
+
+function scanRawMaskNum(s: ViewSession, cur: ChunkCursor, start: number, end: number, out: MaskAcc): void {
+  const width = s.bytesPerSample;
+  let pos = start;
+  while (pos < end) {
+    const view = seekCursor(s, cur, pos);
+    const sliceEnd = end < cur.end ? end : cur.end;
+    scanChunkSliceMask(view, width, pos - cur.start, sliceEnd - cur.start, out);
+    pos = sliceEnd;
+  }
 }
-function addRecordAt(s: ViewSession, state: RangeState, bit: number, level: number, group: number): boolean {
+function scanRawMaskBig(s: ViewSession, start: bigint, end: bigint, out: MaskAcc): void {
+  const width = s.bytesPerSample;
+  let pos = start;
+  while (pos < end) {
+    const loc = s.reader.getChunkAt(pos);
+    if (!loc) throw new Error(`Shared sample ${pos} is not committed`);
+    const count = Math.min(loc.committed - loc.offset, Number(end - pos));
+    scanChunkSliceMask(loc.view, width, loc.offset, loc.offset + count, out);
+    pos += BigInt(count);
+  }
+}
+
+function addSummaryRecord(s: ViewSession, level: number, group: number, out: MaskAcc): boolean {
   const target = s.levels[level]!;
   if (group < 0 || group >= target.count) return false;
-  const page = target.pages.get(Math.floor(group / PAGE_GROUPS));
+  const page = target.pages.get(group >>> 16);
   if (!page) return false;
-  const offset = (group % PAGE_GROUPS) * 4,
-    view = page.view;
-  const ones = (view[offset]! & bit) !== 0,
-    zeros = (view[offset + 1]! & bit) !== 0,
-    first = (view[offset + 2]! & bit) !== 0 ? 1 : 0;
-  if (first !== state.previous) state.edge = 1;
-  if (ones) state.high = 1;
-  if (zeros) state.low = 0;
-  if (ones && zeros) state.edge = 1;
-  state.previous = (view[offset + 3]! & bit) !== 0 ? 1 : 0;
+  const offset = (group & 0xffff) << 1;
+  out.ones = (out.ones | page.view[offset]!) >>> 0;
+  out.zeros = (out.zeros | page.view[offset + 1]!) >>> 0;
   return true;
 }
-function addSamplesAt(s: ViewSession, state: RangeState, bit: number, start: number, end: number): void {
-  if (start >= end) return;
-  const data = s.reader.readRange(BigInt(start), BigInt(end));
-  if (!data) throw new Error(`Shared samples ${start}..${end} are not committed`);
-  const samples = data.length / s.bytesPerSample;
-  let previous = state.previous;
-  if (s.bytesPerSample === 1) {
-    for (let index = 0; index < samples; index++) {
-      const active = (data[index]! & bit) !== 0 ? 1 : 0;
-      if (active) state.high = 1;
-      else state.low = 0;
-      if (active !== previous) state.edge = 1;
-      previous = active;
-    }
-  } else if (s.bytesPerSample === 2 && data.byteOffset % 2 === 0) {
-    const values = new Uint16Array(data.buffer, data.byteOffset, samples);
-    for (let index = 0; index < samples; index++) {
-      const active = (values[index]! & bit) !== 0 ? 1 : 0;
-      if (active) state.high = 1;
-      else state.low = 0;
-      if (active !== previous) state.edge = 1;
-      previous = active;
-    }
-  } else if (s.bytesPerSample === 2) {
-    for (let index = 0, offset = 0; index < samples; index++, offset += 2) {
-      const active = ((data[offset]! | (data[offset + 1]! << 8)) & bit) !== 0 ? 1 : 0;
-      if (active) state.high = 1;
-      else state.low = 0;
-      if (active !== previous) state.edge = 1;
-      previous = active;
-    }
-  } else if (s.bytesPerSample === 3) {
-    for (let index = 0, offset = 0; index < samples; index++, offset += 3) {
-      const active = ((data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16)) & bit) !== 0 ? 1 : 0;
-      if (active) state.high = 1;
-      else state.low = 0;
-      if (active !== previous) state.edge = 1;
-      previous = active;
-    }
-  } else if (data.byteOffset % 4 === 0) {
-    const values = new Uint32Array(data.buffer, data.byteOffset, samples);
-    for (let index = 0; index < samples; index++) {
-      const active = (values[index]! & bit) !== 0 ? 1 : 0;
-      if (active) state.high = 1;
-      else state.low = 0;
-      if (active !== previous) state.edge = 1;
-      previous = active;
-    }
-  } else {
-    for (let index = 0, offset = 0; index < samples; index++, offset += 4) {
-      const active =
-        ((data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16) | (data[offset + 3]! << 24)) & bit) !== 0
-          ? 1
-          : 0;
-      if (active) state.high = 1;
-      else state.low = 0;
-      if (active !== previous) state.edge = 1;
-      previous = active;
-    }
-  }
-  state.previous = previous;
-}
-function scanRangeNumber(
+
+function scanRangeMaskNum(
   s: ViewSession,
-  state: RangeState,
-  bit: number,
+  cur: ChunkCursor,
   start: number,
   end: number,
   level: number,
   approximate: boolean,
+  out: MaskAcc,
 ): void {
   if (start >= end) return;
-  const step = s.levels[level]!.groupSamples,
-    aligned = Math.ceil(start / step) * step;
+  const step = s.levels[level]!.groupSamples;
+  const aligned = Math.ceil(start / step) * step;
   if (level > 0) {
     if (aligned > start) {
       const edgeEnd = aligned < end ? aligned : end;
-      scanRangeNumber(s, state, bit, start, edgeEnd, level - 1, approximate);
+      scanRangeMaskNum(s, cur, start, edgeEnd, level - 1, approximate, out);
       start = edgeEnd;
     }
     while (start + step <= end) {
-      if (!addRecordAt(s, state, bit, level, Math.floor(start / step))) break;
+      if (!addSummaryRecord(s, level, Math.floor(start / step), out)) break;
       start += step;
     }
-    if (start < end) scanRangeNumber(s, state, bit, start, end, level - 1, approximate);
+    if (start < end) scanRangeMaskNum(s, cur, start, end, level - 1, approximate, out);
     return;
   }
   if (aligned > start) {
     const edgeEnd = aligned < end ? aligned : end;
-    if (!approximate || !addRecordAt(s, state, bit, 0, Math.floor(start / step)))
-      addSamplesAt(s, state, bit, start, edgeEnd);
+    if (!approximate || !addSummaryRecord(s, 0, Math.floor(start / step), out))
+      scanRawMaskNum(s, cur, start, edgeEnd, out);
     start = edgeEnd;
   }
   while (start + step <= end) {
-    if (!addRecordAt(s, state, bit, 0, Math.floor(start / step))) break;
+    if (!addSummaryRecord(s, 0, Math.floor(start / step), out)) break;
     start += step;
   }
-  if (!approximate || !addRecordAt(s, state, bit, 0, Math.floor(start / step))) addSamplesAt(s, state, bit, start, end);
+  if (start < end) {
+    if (!approximate || !addSummaryRecord(s, 0, Math.floor(start / step), out)) scanRawMaskNum(s, cur, start, end, out);
+  }
 }
+
+function alignUpBig(position: bigint, step: bigint): bigint {
+  const remainder = position % step;
+  return remainder ? position + step - remainder : position;
+}
+function scanRangeMaskBig(s: ViewSession, start: bigint, end: bigint, level: number, out: MaskAcc): void {
+  if (start >= end) return;
+  const step = BigInt(s.levels[level]!.groupSamples),
+    aligned = alignUpBig(start, step);
+  if (level > 0) {
+    if (aligned > start) {
+      const edgeEnd = aligned < end ? aligned : end;
+      scanRangeMaskBig(s, start, edgeEnd, level - 1, out);
+      start = edgeEnd;
+    }
+    while (start + step <= end) {
+      if (!addSummaryRecord(s, level, Number(start / step), out)) break;
+      start += step;
+    }
+    if (start < end) scanRangeMaskBig(s, start, end, level - 1, out);
+    return;
+  }
+  if (aligned > start) {
+    const edgeEnd = aligned < end ? aligned : end;
+    scanRawMaskBig(s, start, edgeEnd, out);
+    start = edgeEnd;
+  }
+  while (start + step <= end) {
+    if (!addSummaryRecord(s, 0, Number(start / step), out)) break;
+    start += step;
+  }
+  if (start < end) scanRawMaskBig(s, start, end, out);
+}
+
+function extractPointsMany(
+  s: ViewSession,
+  cur: ChunkCursor,
+  start: number,
+  end: number,
+  bits: readonly number[],
+  results: readonly ViewChannelResult[],
+): void {
+  const count = end - start;
+  const channelCount = results.length;
+  const buffers = results.map((res) => {
+    const buf = new Uint8Array(count);
+    res.points = buf;
+    return buf;
+  });
+  const width = s.bytesPerSample;
+  let dst = 0,
+    pos = start;
+  while (pos < end) {
+    const view = seekCursor(s, cur, pos);
+    const sliceEnd = end < cur.end ? end : cur.end;
+    const off = pos - cur.start;
+    const offEnd = sliceEnd - cur.start;
+    if (width === 1) {
+      const bytes = view.bytes;
+      for (let i = off; i < offEnd; i++, dst++) {
+        const v = bytes[i]!;
+        for (let c = 0; c < channelCount; c++) buffers[c]![dst] = (v & bits[c]!) !== 0 ? 1 : 0;
+      }
+    } else if (width === 2) {
+      const shorts = view.shorts16;
+      for (let i = off; i < offEnd; i++, dst++) {
+        const v = shorts[i]!;
+        for (let c = 0; c < channelCount; c++) buffers[c]![dst] = (v & bits[c]!) !== 0 ? 1 : 0;
+      }
+    } else if (width === 4) {
+      const words = view.words32;
+      for (let i = off; i < offEnd; i++, dst++) {
+        const v = words[i]!;
+        for (let c = 0; c < channelCount; c++) buffers[c]![dst] = (v & bits[c]!) !== 0 ? 1 : 0;
+      }
+    } else {
+      const bytes = view.bytes;
+      for (let i = off, bOff = off * 3; i < offEnd; i++, bOff += 3, dst++) {
+        const v = bytes[bOff]! | (bytes[bOff + 1]! << 8) | (bytes[bOff + 2]! << 16);
+        for (let c = 0; c < channelCount; c++) buffers[c]![dst] = (v & bits[c]!) !== 0 ? 1 : 0;
+      }
+    }
+    pos = sliceEnd;
+  }
+}
+
+function extractPointsBig(s: ViewSession, start: bigint, end: bigint, bit: number): Uint8Array | undefined {
+  const count = Number(end - start);
+  const points = new Uint8Array(count);
+  const width = s.bytesPerSample;
+  let dst = 0,
+    pos = start;
+  while (pos < end) {
+    const loc = s.reader.getChunkAt(pos);
+    if (!loc) return undefined;
+    const take = Math.min(loc.committed - loc.offset, Number(end - pos));
+    const off = loc.offset,
+      offEnd = off + take;
+    if (width === 1) {
+      const bytes = loc.view.bytes;
+      for (let i = off; i < offEnd; i++, dst++) points[dst] = (bytes[i]! & bit) !== 0 ? 1 : 0;
+    } else if (width === 2) {
+      const shorts = loc.view.shorts16;
+      for (let i = off; i < offEnd; i++, dst++) points[dst] = (shorts[i]! & bit) !== 0 ? 1 : 0;
+    } else if (width === 4) {
+      const words = loc.view.words32;
+      for (let i = off; i < offEnd; i++, dst++) points[dst] = (words[i]! & bit) !== 0 ? 1 : 0;
+    } else {
+      const bytes = loc.view.bytes;
+      for (let i = off, bOff = off * 3; i < offEnd; i++, bOff += 3, dst++)
+        points[dst] = ((bytes[bOff]! | (bytes[bOff + 1]! << 8) | (bytes[bOff + 2]! << 16)) & bit) !== 0 ? 1 : 0;
+    }
+    pos += BigInt(take);
+  }
+  return points;
+}
+
 function answerQueryNumbers(
   s: ViewSession,
   request: Extract<ViewRequest, { type: 'query' }>,
@@ -585,38 +730,46 @@ function answerQueryNumbers(
 ): void {
   const start = Number(begin),
     end = Number(finish),
-    availableEnd = Math.min(end, Number(s.length));
-  const low = new Uint8Array(request.bins).fill(1),
-    high = new Uint8Array(request.bins),
-    edge = new Uint8Array(request.bins),
-    packed = new Uint8Array(request.bins).fill(8);
+    availableEnd = Math.min(end, Number(s.length)),
+    bins = request.bins;
+  const low = new Uint8Array(bins).fill(1),
+    high = new Uint8Array(bins),
+    edge = new Uint8Array(bins),
+    packed = new Uint8Array(bins).fill(8);
   let points: Uint8Array | undefined;
   if (start < availableEnd) {
     const width = end - start,
       bit = maskFor(request.channel),
-      state: RangeState = { low: 1, high: 0, edge: 0, previous: 0 };
-    const approximate = width / request.bins >= SHARED_SUMMARY_GROUP_SAMPLES;
+      binSpan = width / bins,
+      approximate = binSpan >= SHARED_SUMMARY_GROUP_SAMPLES;
     let level = s.levels.length - 1;
-    while (level > 0 && (s.levels[level]!.groupSamples > width / request.bins || !s.levels[level]!.count)) level--;
-    for (let index = 0; index < request.bins; index++) {
-      const a = start + Math.floor(width * (index / request.bins));
-      const b = index + 1 === request.bins ? end : start + Math.floor(width * ((index + 1) / request.bins));
+    while (level > 0 && (s.levels[level]!.groupSamples > binSpan || !s.levels[level]!.count)) level--;
+    const cur: ChunkCursor = { view: null, start: 0, end: 0 };
+    const acc: MaskAcc = { ones: 0, zeros: 0 };
+    for (let index = 0; index < bins; index++) {
+      const a = start + Math.floor(width * (index / bins));
+      const b = index + 1 === bins ? end : start + Math.floor(width * ((index + 1) / bins));
       if (a >= availableEnd) break;
       const boundedB = b > availableEnd ? availableEnd : b,
         queryEnd = boundedB > a ? boundedB : a + 1;
-      state.low = 1;
-      state.high = 0;
-      state.edge = 0;
-      state.previous = a > 0 ? (sampleAt(s, BigInt(a - 1)) & bit ? 1 : 0) : 0;
-      scanRangeNumber(s, state, bit, a, queryEnd, level, approximate);
-      low[index] = state.low;
-      high[index] = state.high;
-      edge[index] = state.edge;
-      packed[index] = state.high | (state.low << 1) | (state.edge << 2);
+      acc.ones = 0;
+      acc.zeros = 0;
+      scanRangeMaskNum(s, cur, a, queryEnd, level, approximate, acc);
+      const firstVal = readSampleNum(s, cur, a);
+      const prevVal = a > 0 ? readSampleNum(s, cur, a - 1) : firstVal;
+      const edgeMask = (acc.ones & acc.zeros) | (firstVal ^ prevVal);
+      const h = (acc.ones & bit) !== 0 ? 1 : 0;
+      const l = (acc.zeros & bit) !== 0 ? 0 : 1;
+      const e = (edgeMask & bit) !== 0 ? 1 : 0;
+      low[index] = l;
+      high[index] = h;
+      edge[index] = e;
+      packed[index] = h | (l << 1) | (e << 2);
     }
-    if (availableEnd - start <= request.bins) {
-      const data = s.reader.readRange(begin, BigInt(availableEnd));
-      if (data) points = exactPoints(data, bit, s.bytesPerSample);
+    if (availableEnd - start <= bins) {
+      const single: ViewChannelResult = { channel: request.channel, low, high, edge, packed };
+      extractPointsMany(s, cur, start, availableEnd, [bit], [single]);
+      points = single.points;
     }
   }
   scope.postMessage(
@@ -627,7 +780,7 @@ function answerQueryNumbers(
       startSample: begin,
       endSample: BigInt(end),
       availableEnd: BigInt(availableEnd),
-      bins: request.bins,
+      bins,
       low,
       high,
       edge,
@@ -637,160 +790,7 @@ function answerQueryNumbers(
     [low.buffer, high.buffer, edge.buffer, packed.buffer, ...(points ? [points.buffer] : [])],
   );
 }
-function addSamplesAtMany(
-  s: ViewSession,
-  states: RangeState[],
-  bits: readonly number[],
-  start: number,
-  end: number,
-): void {
-  if (start >= end) return;
-  const data = s.reader.readRange(BigInt(start), BigInt(end));
-  if (!data) throw new Error(`Shared samples ${start}..${end} are not committed`);
-  const samples = data.length / s.bytesPerSample;
-  if (s.bytesPerSample === 1) {
-    for (let index = 0; index < samples; index++) {
-      const value = data[index]!;
-      for (let channel = 0; channel < states.length; channel++) {
-        const state = states[channel]!,
-          active = (value & bits[channel]!) !== 0 ? 1 : 0;
-        if (active) state.high = 1;
-        else state.low = 0;
-        if (active !== state.previous) state.edge = 1;
-        state.previous = active;
-      }
-    }
-  } else if (s.bytesPerSample === 2 && data.byteOffset % 2 === 0) {
-    const values = new Uint16Array(data.buffer, data.byteOffset, samples);
-    for (let index = 0; index < samples; index++) {
-      const value = values[index]!;
-      for (let channel = 0; channel < states.length; channel++) {
-        const state = states[channel]!,
-          active = (value & bits[channel]!) !== 0 ? 1 : 0;
-        if (active) state.high = 1;
-        else state.low = 0;
-        if (active !== state.previous) state.edge = 1;
-        state.previous = active;
-      }
-    }
-  } else if (s.bytesPerSample === 2) {
-    for (let index = 0, offset = 0; index < samples; index++, offset += 2) {
-      const value = data[offset]! | (data[offset + 1]! << 8);
-      for (let channel = 0; channel < states.length; channel++) {
-        const state = states[channel]!,
-          active = (value & bits[channel]!) !== 0 ? 1 : 0;
-        if (active) state.high = 1;
-        else state.low = 0;
-        if (active !== state.previous) state.edge = 1;
-        state.previous = active;
-      }
-    }
-  } else if (s.bytesPerSample === 3) {
-    for (let index = 0, offset = 0; index < samples; index++, offset += 3) {
-      const value = data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16);
-      for (let channel = 0; channel < states.length; channel++) {
-        const state = states[channel]!,
-          active = (value & bits[channel]!) !== 0 ? 1 : 0;
-        if (active) state.high = 1;
-        else state.low = 0;
-        if (active !== state.previous) state.edge = 1;
-        state.previous = active;
-      }
-    }
-  } else if (data.byteOffset % 4 === 0) {
-    const values = new Uint32Array(data.buffer, data.byteOffset, samples);
-    for (let index = 0; index < samples; index++) {
-      const value = values[index]!;
-      for (let channel = 0; channel < states.length; channel++) {
-        const state = states[channel]!,
-          active = (value & bits[channel]!) !== 0 ? 1 : 0;
-        if (active) state.high = 1;
-        else state.low = 0;
-        if (active !== state.previous) state.edge = 1;
-        state.previous = active;
-      }
-    }
-  } else {
-    for (let index = 0, offset = 0; index < samples; index++, offset += 4) {
-      const value =
-        (data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16) | (data[offset + 3]! << 24)) >>> 0;
-      for (let channel = 0; channel < states.length; channel++) {
-        const state = states[channel]!,
-          active = (value & bits[channel]!) !== 0 ? 1 : 0;
-        if (active) state.high = 1;
-        else state.low = 0;
-        if (active !== state.previous) state.edge = 1;
-        state.previous = active;
-      }
-    }
-  }
-}
-function addRecordAtMany(
-  s: ViewSession,
-  states: RangeState[],
-  bits: readonly number[],
-  level: number,
-  group: number,
-): boolean {
-  const target = s.levels[level]!;
-  if (group < 0 || group >= target.count) return false;
-  const page = target.pages.get(Math.floor(group / PAGE_GROUPS));
-  if (!page) return false;
-  const offset = (group % PAGE_GROUPS) * 4,
-    view = page.view;
-  const ones = view[offset]!,
-    zeros = view[offset + 1]!,
-    first = view[offset + 2]!,
-    last = view[offset + 3]!;
-  for (let channel = 0; channel < states.length; channel++) {
-    const state = states[channel]!,
-      bit = bits[channel]!;
-    if ((first & bit) !== 0 ? state.previous !== 1 : state.previous !== 0) state.edge = 1;
-    if ((ones & bit) !== 0) state.high = 1;
-    if ((zeros & bit) !== 0) state.low = 0;
-    if ((ones & bit) !== 0 && (zeros & bit) !== 0) state.edge = 1;
-    state.previous = (last & bit) !== 0 ? 1 : 0;
-  }
-  return true;
-}
-function scanRangeMany(
-  s: ViewSession,
-  states: RangeState[],
-  bits: readonly number[],
-  start: number,
-  end: number,
-  level: number,
-  approximate: boolean,
-): void {
-  if (start >= end) return;
-  const step = s.levels[level]!.groupSamples,
-    aligned = Math.ceil(start / step) * step;
-  if (level > 0) {
-    if (aligned > start) {
-      const edgeEnd = aligned < end ? aligned : end;
-      scanRangeMany(s, states, bits, start, edgeEnd, level - 1, approximate);
-      start = edgeEnd;
-    }
-    while (start + step <= end) {
-      if (!addRecordAtMany(s, states, bits, level, Math.floor(start / step))) break;
-      start += step;
-    }
-    if (start < end) scanRangeMany(s, states, bits, start, end, level - 1, approximate);
-    return;
-  }
-  if (aligned > start) {
-    const edgeEnd = aligned < end ? aligned : end;
-    if (!approximate || !addRecordAtMany(s, states, bits, 0, Math.floor(start / step)))
-      addSamplesAtMany(s, states, bits, start, edgeEnd);
-    start = edgeEnd;
-  }
-  while (start + step <= end) {
-    if (!addRecordAtMany(s, states, bits, 0, Math.floor(start / step))) break;
-    start += step;
-  }
-  if (!approximate || !addRecordAtMany(s, states, bits, 0, Math.floor(start / step)))
-    addSamplesAtMany(s, states, bits, start, end);
-}
+
 function answerQueryManyNumbers(
   s: ViewSession,
   request: Extract<ViewRequest, { type: 'query-many' }>,
@@ -800,50 +800,51 @@ function answerQueryManyNumbers(
   const start = Number(begin),
     end = Number(finish),
     availableEnd = Math.min(end, Number(s.length)),
-    bits = request.channels.map(maskFor);
+    bins = request.bins,
+    bits = request.channels.map(maskFor),
+    channelCount = bits.length;
   const results: ViewChannelResult[] = request.channels.map((channel) => ({
     channel,
-    low: new Uint8Array(request.bins).fill(1),
-    high: new Uint8Array(request.bins),
-    edge: new Uint8Array(request.bins),
-    packed: new Uint8Array(request.bins).fill(8),
+    low: new Uint8Array(bins).fill(1),
+    high: new Uint8Array(bins),
+    edge: new Uint8Array(bins),
+    packed: new Uint8Array(bins).fill(8),
   }));
   if (start < availableEnd) {
     const width = end - start,
-      states: RangeState[] = bits.map(() => ({ low: 1, high: 0, edge: 0, previous: 0 }));
-    const approximate = width / request.bins >= SHARED_SUMMARY_GROUP_SAMPLES;
+      binSpan = width / bins,
+      approximate = binSpan >= SHARED_SUMMARY_GROUP_SAMPLES;
     let level = s.levels.length - 1;
-    while (level > 0 && (s.levels[level]!.groupSamples > width / request.bins || !s.levels[level]!.count)) level--;
-    for (let index = 0; index < request.bins; index++) {
-      const a = start + Math.floor(width * (index / request.bins));
-      const b = index + 1 === request.bins ? end : start + Math.floor(width * ((index + 1) / request.bins));
+    while (level > 0 && (s.levels[level]!.groupSamples > binSpan || !s.levels[level]!.count)) level--;
+    const cur: ChunkCursor = { view: null, start: 0, end: 0 };
+    const acc: MaskAcc = { ones: 0, zeros: 0 };
+    for (let index = 0; index < bins; index++) {
+      const a = start + Math.floor(width * (index / bins));
+      const b = index + 1 === bins ? end : start + Math.floor(width * ((index + 1) / bins));
       if (a >= availableEnd) break;
       const boundedB = b > availableEnd ? availableEnd : b,
         queryEnd = boundedB > a ? boundedB : a + 1;
-      const previousValue = a > 0 ? sampleAt(s, BigInt(a - 1)) : 0;
-      for (let channel = 0; channel < states.length; channel++) {
-        const state = states[channel]!;
-        state.low = 1;
-        state.high = 0;
-        state.edge = 0;
-        state.previous = (previousValue & bits[channel]!) !== 0 ? 1 : 0;
-      }
-      scanRangeMany(s, states, bits, a, queryEnd, level, approximate);
-      for (let channel = 0; channel < states.length; channel++) {
-        const state = states[channel]!,
-          result = results[channel]!;
-        result.low[index] = state.low;
-        result.high[index] = state.high;
-        result.edge[index] = state.edge;
-        result.packed[index] = state.high | (state.low << 1) | (state.edge << 2);
+      acc.ones = 0;
+      acc.zeros = 0;
+      scanRangeMaskNum(s, cur, a, queryEnd, level, approximate, acc);
+      const firstVal = readSampleNum(s, cur, a);
+      const prevVal = a > 0 ? readSampleNum(s, cur, a - 1) : firstVal;
+      const ones = acc.ones,
+        zeros = acc.zeros,
+        edgeMask = (ones & zeros) | (firstVal ^ prevVal);
+      for (let c = 0; c < channelCount; c++) {
+        const bit = bits[c]!,
+          res = results[c]!;
+        const h = (ones & bit) !== 0 ? 1 : 0;
+        const l = (zeros & bit) !== 0 ? 0 : 1;
+        const e = (edgeMask & bit) !== 0 ? 1 : 0;
+        res.low[index] = l;
+        res.high[index] = h;
+        res.edge[index] = e;
+        res.packed[index] = h | (l << 1) | (e << 2);
       }
     }
-    if (availableEnd - start <= request.bins) {
-      const data = s.reader.readRange(begin, BigInt(availableEnd));
-      if (data)
-        for (let channel = 0; channel < results.length; channel++)
-          results[channel]!.points = exactPoints(data, bits[channel]!, s.bytesPerSample);
-    }
+    if (availableEnd - start <= bins) extractPointsMany(s, cur, start, availableEnd, bits, results);
   }
   const transfer: Transferable[] = [];
   for (const result of results)
@@ -861,12 +862,13 @@ function answerQueryManyNumbers(
       startSample: begin,
       endSample: BigInt(end),
       availableEnd: BigInt(availableEnd),
-      bins: request.bins,
+      bins,
       results,
     },
     transfer,
   );
 }
+
 function answerQuery(s: ViewSession, request: Extract<ViewRequest, { type: 'query' }>): void {
   if (!Number.isInteger(request.channel) || request.channel < 0 || request.channel >= s.channelCount)
     throw new RangeError('channel out of range');
@@ -877,31 +879,41 @@ function answerQuery(s: ViewSession, request: Extract<ViewRequest, { type: 'quer
     answerQueryNumbers(s, request, start, end);
     return;
   }
-  const availableEnd = end > s.length ? s.length : end;
-  const low = new Uint8Array(request.bins).fill(1),
-    high = new Uint8Array(request.bins),
-    edge = new Uint8Array(request.bins),
-    packed = new Uint8Array(request.bins).fill(8);
+  const availableEnd = end > s.length ? s.length : end,
+    bins = request.bins;
+  const low = new Uint8Array(bins).fill(1),
+    high = new Uint8Array(bins),
+    edge = new Uint8Array(bins),
+    packed = new Uint8Array(bins).fill(8);
   let points: Uint8Array | undefined;
   if (start < availableEnd) {
     const width = end - start,
-      divisor = BigInt(request.bins);
-    for (let index = 0; index < request.bins; index++) {
+      divisor = BigInt(bins),
+      bit = maskFor(request.channel);
+    let level = s.levels.length - 1;
+    while (level > 0 && !s.levels[level]!.count) level--;
+    const acc: MaskAcc = { ones: 0, zeros: 0 };
+    for (let index = 0; index < bins; index++) {
       const a = start + (width * BigInt(index)) / divisor;
-      const b = index + 1 === request.bins ? end : start + (width * BigInt(index + 1)) / divisor;
+      const b = index + 1 === bins ? end : start + (width * BigInt(index + 1)) / divisor;
       if (a >= availableEnd) continue;
-      const boundedB = b > availableEnd ? availableEnd : b;
-      const queryEnd = boundedB > a ? boundedB : a + 1n;
-      const state = rangeState(s, request.channel, a, queryEnd);
-      low[index] = state.low;
-      high[index] = state.high;
-      edge[index] = state.edge;
-      packed[index] = state.high | (state.low << 1) | (state.edge << 2);
+      const boundedB = b > availableEnd ? availableEnd : b,
+        queryEnd = boundedB > a ? boundedB : a + 1n;
+      acc.ones = 0;
+      acc.zeros = 0;
+      scanRangeMaskBig(s, a, queryEnd, level, acc);
+      const firstVal = readSampleBig(s, a);
+      const prevVal = a > 0n ? readSampleBig(s, a - 1n) : firstVal;
+      const edgeMask = (acc.ones & acc.zeros) | (firstVal ^ prevVal);
+      const h = (acc.ones & bit) !== 0 ? 1 : 0;
+      const l = (acc.zeros & bit) !== 0 ? 0 : 1;
+      const e = (edgeMask & bit) !== 0 ? 1 : 0;
+      low[index] = l;
+      high[index] = h;
+      edge[index] = e;
+      packed[index] = h | (l << 1) | (e << 2);
     }
-    if (availableEnd - start <= BigInt(request.bins)) {
-      const data = s.reader.readRange(start, availableEnd);
-      if (data) points = exactPoints(data, maskFor(request.channel), s.bytesPerSample);
-    }
+    if (availableEnd - start <= BigInt(bins)) points = extractPointsBig(s, start, availableEnd, bit);
   }
   scope.postMessage(
     {
@@ -911,7 +923,7 @@ function answerQuery(s: ViewSession, request: Extract<ViewRequest, { type: 'quer
       startSample: start,
       endSample: end,
       availableEnd,
-      bins: request.bins,
+      bins,
       low,
       high,
       edge,
@@ -921,6 +933,7 @@ function answerQuery(s: ViewSession, request: Extract<ViewRequest, { type: 'quer
     [low.buffer, high.buffer, edge.buffer, packed.buffer, ...(points ? [points.buffer] : [])],
   );
 }
+
 function answerQueryMany(s: ViewSession, request: Extract<ViewRequest, { type: 'query-many' }>): void {
   if (
     !request.channels.length ||
@@ -935,6 +948,7 @@ function answerQueryMany(s: ViewSession, request: Extract<ViewRequest, { type: '
     throw new RangeError('batch query requires safe sample positions');
   answerQueryManyNumbers(s, request, start, end);
 }
+
 function answerEdges(s: ViewSession, request: Extract<ViewRequest, { type: 'edges' }>): void {
   const start = request.startSample < 1n ? 1n : request.startSample,
     end = request.endSample > s.length ? s.length : request.endSample;
@@ -943,11 +957,64 @@ function answerEdges(s: ViewSession, request: Extract<ViewRequest, { type: 'edge
   const bit = maskFor(request.channel),
     output: bigint[] = [];
   if (start < end) {
-    let previous = sampleAt(s, start - 1n) & bit;
-    for (let position = start; position < end; position++) {
-      const value = sampleAt(s, position) & bit;
-      if (value !== previous) output.push(position);
-      previous = value;
+    let previous = readSampleBig(s, start - 1n) & bit;
+    const width = s.bytesPerSample;
+    const mask4 = width === 1 ? (bit * 0x01010101) >>> 0 : 0;
+    for (let pos = start; pos < end;) {
+      const loc = s.reader.getChunkAt(pos);
+      if (!loc) throw new Error(`Shared sample ${pos} is not committed`);
+      const count = Math.min(loc.committed - loc.offset, Number(end - pos));
+      const baseOff = loc.offset,
+        endOff = baseOff + count;
+      if (width === 1) {
+        const bytes = loc.view.bytes,
+          words = loc.view.words32;
+        let i = baseOff;
+        while (i < endOff) {
+          if ((i & 3) === 0 && i + 4 <= endOff) {
+            const target4 = previous ? mask4 : 0;
+            let word = i >>> 2;
+            const wordEnd = endOff >>> 2;
+            while (word < wordEnd && (words[word]! & mask4) >>> 0 === target4) word++;
+            i = word << 2;
+            if (i >= endOff) break;
+          }
+          const val = bytes[i]! & bit;
+          if (val !== previous) {
+            output.push(pos + BigInt(i - baseOff));
+            previous = val;
+          }
+          i++;
+        }
+      } else if (width === 2) {
+        const shorts = loc.view.shorts16;
+        for (let i = baseOff; i < endOff; i++) {
+          const val = shorts[i]! & bit;
+          if (val !== previous) {
+            output.push(pos + BigInt(i - baseOff));
+            previous = val;
+          }
+        }
+      } else if (width === 4) {
+        const words = loc.view.words32;
+        for (let i = baseOff; i < endOff; i++) {
+          const val = words[i]! & bit;
+          if (val !== previous) {
+            output.push(pos + BigInt(i - baseOff));
+            previous = val;
+          }
+        }
+      } else {
+        const bytes = loc.view.bytes;
+        for (let i = baseOff, bOff = baseOff * 3; i < endOff; i++, bOff += 3) {
+          const val = (bytes[bOff]! | (bytes[bOff + 1]! << 8) | (bytes[bOff + 2]! << 16)) & bit;
+          if (val !== previous) {
+            output.push(pos + BigInt(i - baseOff));
+            previous = val;
+          }
+        }
+      }
+      pos += BigInt(count);
     }
   }
   scope.postMessage({
@@ -959,16 +1026,22 @@ function answerEdges(s: ViewSession, request: Extract<ViewRequest, { type: 'edge
     edges: output,
   });
 }
+
 async function consume(s: ViewSession): Promise<void> {
+  let lastYield = performance.now();
   try {
     while (true) {
-      const part = await s.reader.next(262_144);
+      const part = await s.reader.next(1_048_576);
       if (!part) {
         s.state = 'complete';
         break;
       }
       processPart(s, part.data);
-      await yieldWorkerTask();
+      const now = performance.now();
+      if (now - lastYield >= 4) {
+        await yieldWorkerTask();
+        lastYield = performance.now();
+      }
     }
   } catch (error) {
     if (error instanceof SharedCaptureError) {
@@ -989,6 +1062,7 @@ async function consume(s: ViewSession): Promise<void> {
     });
   }
 }
+
 async function handle(request: ViewRequest): Promise<void> {
   if (request.type === 'start') {
     if (session) throw new Error('Viewport Worker already started');
@@ -1009,10 +1083,8 @@ async function handle(request: ViewRequest): Promise<void> {
       groupCount: 0,
       ones: 0,
       zeros: 0,
-      first: 0,
-      last: 0,
       levels,
-      folds: levels.map(() => ({ count: 0, ones: 0, zeros: 0, first: 0, last: 0 })),
+      folds: levels.map(() => ({ count: 0, ones: 0, zeros: 0 })),
       summaryBytes: 0,
       lastProgressAt: -Infinity,
       reportedLength: 0n,

@@ -1,5 +1,5 @@
 import { minSample, maxSample } from '../libhakei/sample-index.js';
-import { formatDuration, formatRate, formatSampleCount } from '../libhakei/units.js';
+import { formatDuration, formatRate } from '../libhakei/units.js';
 import type { TransferProgress } from '../libhakei/device.js';
 import { scaleSamples } from '../libhakei/sample-index.js';
 import { decoderDefinition, decoderDefinitions, hasDecoderDefinition } from '../decoders/index.js';
@@ -53,6 +53,43 @@ import {
 const FIRST_RUN_CAPTURE_KEY = 'hakei.firstRunCapture';
 const PROTOCOLS_STORAGE_KEY = 'hakei.protocols.v1';
 const WAVE_SETTINGS_VERSION = 1;
+const NBSP = '\u00a0';
+
+function padMetric(value: string, width: number): string {
+  return value.length < width ? NBSP.repeat(width - value.length) + value : value;
+}
+
+function formatStableNumber(value: number): string {
+  const abs = Math.abs(value);
+  if (abs >= 1000) return Math.round(value).toString();
+  if (abs >= 100) return value.toFixed(1);
+  if (abs >= 10) return value.toFixed(2);
+  return value.toFixed(3);
+}
+
+function formatStableDuration(seconds: number): string {
+  if (!Number.isFinite(seconds)) return '—';
+  const units = [
+    [60, 'min'],
+    [1, 's'],
+    [1e-3, 'ms'],
+    [1e-6, 'µs'],
+    [1e-9, 'ns'],
+  ] as const;
+  const [scale, unit] = units.find(([factor]) => Math.abs(seconds) >= factor) ?? (seconds ? units[4] : units[1]);
+  return `${formatStableNumber(seconds / scale)} ${unit}`;
+}
+
+function formatStableCount(value: number | bigint): string {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return '—';
+  const prefixes = ['', 'k', 'M', 'G', 'T', 'P', 'E'];
+  let index = 0;
+  while (index < prefixes.length - 1 && Number((Math.abs(numeric) / 1000 ** index).toFixed(3)) >= 1000) index++;
+  const scaled = numeric / 1000 ** index;
+  const text = index === 0 ? Math.round(scaled).toString() : formatStableNumber(scaled);
+  return `${text} ${prefixes[index]}`.trimEnd();
+}
 
 interface DigitalWaveSettings {
   name?: string;
@@ -202,8 +239,13 @@ export class AnalyzerApp {
   private captureAbort: AbortController | null = null;
   private decodeTimer: ReturnType<typeof setTimeout> | null = null;
   private captureStop: AbortController | null = null;
+  private activeCaptureCleanup: Promise<void> | null = null;
+  private startingCapture = false;
+  private liveUiFrame = 0;
+  private lastRenderStatusAt = 0;
   private acquisitionMemory: BudgetSnapshot | null = null;
   private transferProgress: TransferProgress | null = null;
+  private showTransferPlaceholder = false;
   private importAbort: AbortController | null = null;
   private saveAbort: AbortController | null = null;
   private firstRunCapturePending = false;
@@ -494,7 +536,6 @@ export class AnalyzerApp {
     this.firstRunCapturePending = false;
     if (!this.hasSavedProtocols && !this.protocols.length && hasDecoderDefinition('pwm')) {
       const pwm = this.addProtocol('pwm', false);
-      pwm.mapping = { data: 0 };
       this.selectProtocol(pwm.id, false);
       this.saveProtocols();
     }
@@ -748,6 +789,7 @@ export class AnalyzerApp {
       this.showMessage({ key: 'message.protocolLimit' });
       return this.protocols[this.protocols.length - 1]!;
     }
+    this.commitForm();
     const count = this.protocols.filter((p) => p.decoder === decoder).length;
     const protocol = this.createProtocol({
       id: `protocol-${++this.nextId}-${crypto.randomUUID()}`,
@@ -755,9 +797,8 @@ export class AnalyzerApp {
       name: decoderName(decoder) + (count ? ` ${count + 1}` : ''),
       color: colors[this.nextId % colors.length]!,
       options: defaults(decoder),
-      mapping: {},
+      mapping: this.defaultProtocolMapping(decoder),
     });
-    this.commitForm();
     this.protocols.push(protocol);
     this.syncTraces();
     this.selectProtocol(protocol.id, false);
@@ -974,7 +1015,66 @@ export class AnalyzerApp {
   private mappingChannelCount(): number {
     return this.capture
       ? (this.capture.logicChannelCount ?? this.capture.store.channelCount)
-      : this.deviceControls.configuration().logicChannels;
+      : this.deviceControls.selectedChannels('logic').length;
+  }
+  private defaultProtocolMapping(
+    decoder: DecoderId,
+    excludeIds?: ReadonlySet<string>,
+    existing?: Readonly<Record<string, ProtocolMappingValue>>,
+  ): Record<string, ProtocolMappingValue> {
+    const mapping: Record<string, ProtocolMappingValue> = existing ? { ...existing } : {};
+    if (!hasDecoderDefinition(decoder)) return mapping;
+    const inputs = decoderDefinition(decoder).ui.inputs;
+    const count = this.mappingChannelCount();
+    const used = new Set<number>();
+    for (const value of Object.values(mapping)) if (typeof value === 'number') used.add(value);
+    const nextChannel = (): number | undefined => {
+      for (let index = 0; index < count; index++) {
+        if (!used.has(index)) {
+          used.add(index);
+          return index;
+        }
+      }
+      return undefined;
+    };
+    const channelInputs = inputs.filter((input) => input.kind !== 'protocol');
+    for (const input of inputs) {
+      if (input.kind !== 'protocol' || mapping[input.key] !== undefined) continue;
+      for (let index = this.protocols.length - 1; index >= 0; index--) {
+        const upstream = this.protocols[index]!;
+        if (excludeIds?.has(upstream.id) || !hasDecoderDefinition(upstream.decoder)) continue;
+        if ((decoderDefinition(upstream.decoder).descriptor.outputs ?? []).includes(input.key)) {
+          mapping[input.key] = { instanceId: upstream.id, protoId: input.key };
+          break;
+        }
+      }
+    }
+    for (const input of channelInputs) {
+      if (input.optional || mapping[input.key] !== undefined) continue;
+      const channel = nextChannel();
+      if (channel !== undefined) mapping[input.key] = channel;
+    }
+    const mapped = channelInputs.filter((input) => typeof mapping[input.key] === 'number');
+    const optional = channelInputs.filter((input) => input.optional && mapping[input.key] === undefined);
+    if (!mapped.length && optional.length) {
+      const preferred = optional.find((input) => !/^(?:clk|clock|reset|rst|cs)$/i.test(input.key)) ?? optional[0]!;
+      const channel = nextChannel();
+      if (channel !== undefined) mapping[preferred.key] = channel;
+    } else if (
+      mapped.length &&
+      optional.length &&
+      mapped.every((input) => /^(?:clk|clock|sck|bclk|sync|lrclk|ws)$/i.test(input.key))
+    ) {
+      let added = 0;
+      for (const input of optional) {
+        if (/^(?:reset|rst|trst|srst|cs|ss|ce|en|load|ldac|rtck|clkrun|serirq|ldrq)$/i.test(input.key)) continue;
+        const channel = nextChannel();
+        if (channel === undefined) break;
+        mapping[input.key] = channel;
+        if (++added >= 2) break;
+      }
+    }
+    return mapping;
   }
   private populateMapping(): void {
     const protocol = this.selectedProtocol,
@@ -1048,7 +1148,8 @@ export class AnalyzerApp {
       const first = Object.values(previous).find((value) => typeof value === 'number');
       if (first !== undefined && inputs[0]?.kind !== 'protocol') next[inputs[0]!.key] = first;
     }
-    protocol.mapping = next;
+    const exclude = new Set([protocol.id, ...downstream.map((item) => item.id)]);
+    protocol.mapping = this.defaultProtocolMapping(decoder, exclude, next);
     this.clearProtocol(protocol);
     for (const item of downstream) {
       for (const [key, value] of Object.entries(item.mapping))
@@ -1392,7 +1493,7 @@ export class AnalyzerApp {
       this.stopCapture();
       return;
     }
-    if (!this.deviceControls.ready) return;
+    if (this.startingCapture || !this.deviceControls.ready) return;
     if (!element<HTMLFormElement>('device-form').reportValidity()) return;
     if (this.deviceControls.device.descriptor.id === 'demo') {
       this.signalControls.sync();
@@ -1403,8 +1504,17 @@ export class AnalyzerApp {
         return;
       }
     }
-    this.commitForm();
-    this.cancelTask(false);
+    this.startingCapture = true;
+    try {
+      this.commitForm();
+      this.cancelTask(false);
+      if (this.activeCaptureCleanup) {
+        await Promise.race([this.activeCaptureCleanup, new Promise<void>((resolve) => setTimeout(resolve, 400))]);
+      }
+    } finally {
+      this.startingCapture = false;
+    }
+    if (this.captureAbort) return;
     const previous = this.capture;
     const previousViewport =
       previous && this.renderer.end > this.renderer.start
@@ -1440,20 +1550,25 @@ export class AnalyzerApp {
       this.renderer.setRenderingEnabled(false);
       this.initialRevealTimer = setTimeout(releaseAtomicReveal, 1500);
     }
-    this.clearCaptureForAcquisition();
-    const heading = element('capture-name');
-    if (nameKey) heading.dataset.i18n = nameKey;
-    else delete heading.dataset.i18n;
-    heading.textContent = nameKey ? t(nameKey) : device.descriptor.name;
     const token = ++this.version,
       abort = new AbortController(),
       stop = new AbortController();
     this.captureAbort = abort;
     this.captureStop = stop;
+    this.clearCaptureForAcquisition(device.connected !== undefined);
+    const heading = element('capture-name');
+    if (nameKey) heading.dataset.i18n = nameKey;
+    else delete heading.dataset.i18n;
+    heading.textContent = nameKey ? t(nameKey) : device.descriptor.name;
     this.acquisitionMemory = null;
     this.setStatus('loading', 'device.acquiring');
     this.showMessage('');
     this.updateMemoryUsage();
+    let resolveCleanup!: () => void;
+    const cleanup = new Promise<void>((resolve) => {
+      resolveCleanup = resolve;
+    });
+    this.activeCaptureCleanup = cleanup;
     try {
       const capture = await deviceCapture(device, configuration, abort.signal, {
         mode,
@@ -1469,9 +1584,9 @@ export class AnalyzerApp {
           this.updateMemoryUsage();
           if (!stop.signal.aborted && this.state !== 'decoding')
             this.setStatus('loading', mode === 'continuous' ? 'capture.continuousProgress' : 'capture.progress', {
-              duration: formatDuration(Number(samples) / configuration.sampleRate),
+              duration: padMetric(formatStableDuration(Number(samples) / configuration.sampleRate), 8),
               target: formatDuration(Number(configuration.sampleCount) / configuration.sampleRate),
-              memory: (memory.usedBytes / 1048576).toFixed(2),
+              memory: padMetric((memory.usedBytes / 1048576).toFixed(2), 6),
             });
         },
         onCapture: (capture) => {
@@ -1482,23 +1597,35 @@ export class AnalyzerApp {
           if (!this.capture) {
             this.setCapture(capture, false, true, initialView(capture));
             this.renderer.updateCapture(capture);
-            this.updateViewport();
+            this.updateViewport(true);
+            if (diagnostics) addStageTiming(diagnostics.ui.captureRefresh, performance.now() - stageStarted);
+            this.acquisitionMemory = capture.acquisition?.memory ?? this.acquisitionMemory;
+            stageStarted = performance.now();
+            this.updateMemoryUsage();
+            if (diagnostics) addStageTiming(diagnostics.ui.memoryRefresh, performance.now() - stageStarted);
           } else {
             this.capture = capture;
-            const labelsStarted = performance.now();
-            this.updateCaptureLabels();
-            if (diagnostics) addStageTiming(diagnostics.ui.captureLabels, performance.now() - labelsStarted);
+            this.acquisitionMemory = capture.acquisition?.memory ?? this.acquisitionMemory;
             this.renderer.updateCapture(capture);
-            this.updateViewport();
+            if (!this.liveUiFrame) {
+              this.liveUiFrame = requestAnimationFrame(() => {
+                this.liveUiFrame = 0;
+                if (token !== this.version || !this.capture) return;
+                const uiDiagnostics = this.capture.diagnostics;
+                const labelsStarted = performance.now();
+                this.updateCaptureLabels();
+                if (uiDiagnostics) addStageTiming(uiDiagnostics.ui.captureLabels, performance.now() - labelsStarted);
+                this.updateViewport();
+                const memStarted = performance.now();
+                this.updateMemoryUsage();
+                if (uiDiagnostics) addStageTiming(uiDiagnostics.ui.memoryRefresh, performance.now() - memStarted);
+              });
+            }
+            if (diagnostics) addStageTiming(diagnostics.ui.captureRefresh, performance.now() - stageStarted);
           }
-          if (diagnostics) addStageTiming(diagnostics.ui.captureRefresh, performance.now() - stageStarted);
-          this.acquisitionMemory = capture.acquisition?.memory ?? this.acquisitionMemory;
-          stageStarted = performance.now();
-          this.updateMemoryUsage();
-          addStageTiming(capture.diagnostics!.ui.memoryRefresh, performance.now() - stageStarted);
           stageStarted = performance.now();
           this.scheduleLiveDecode();
-          addStageTiming(capture.diagnostics!.ui.decodeScheduling, performance.now() - stageStarted);
+          if (diagnostics) addStageTiming(diagnostics.ui.decodeScheduling, performance.now() - stageStarted);
         },
       });
       if (token !== this.version) {
@@ -1529,7 +1656,8 @@ export class AnalyzerApp {
       this.captureAbort = null;
       this.captureStop = null;
       this.acquisitionMemory = null;
-      this.updateMemoryUsage();
+      if (this.capture) this.clearCaptureView();
+      else this.updateMemoryUsage();
       if (stop.signal.aborted && error === stop.signal.reason) {
         this.setStatus('ready', 'device.stopped');
         return;
@@ -1544,6 +1672,13 @@ export class AnalyzerApp {
         true,
       );
     } finally {
+      if (token === this.version) {
+        this.showTransferPlaceholder = false;
+        this.syncEmptyState();
+        this.renderTransferProgress();
+      }
+      if (this.activeCaptureCleanup === cleanup) this.activeCaptureCleanup = null;
+      resolveCleanup();
       if (revealAtomic) releaseAtomicReveal();
     }
   }
@@ -1551,6 +1686,7 @@ export class AnalyzerApp {
     if (cancel) {
       this.cancelTask(false);
       this.transferProgress = null;
+      this.showTransferPlaceholder = false;
       this.renderTransferProgress();
     }
     if (this.capture && this.capture !== capture) this.releaseCapture(this.capture);
@@ -1770,17 +1906,18 @@ export class AnalyzerApp {
     if (!selection || physical === undefined) return;
     storeWaveSettings(waveSettingsKey(selection.driverId, 'analog', physical), { name, settings });
   }
-  private clearCaptureForAcquisition(): void {
+  private clearCaptureForAcquisition(keepTransferPlaceholder = false): void {
     const previous = this.capture;
     this.releaseCapture(previous);
-    this.clearCaptureView();
+    this.clearCaptureView(keepTransferPlaceholder);
   }
   private releaseCapture(capture: Capture | null): void {
     if (!capture) return;
     if ('dispose' in capture.store && typeof capture.store.dispose === 'function') capture.store.dispose();
   }
-  private clearCaptureView(): void {
+  private clearCaptureView(keepTransferPlaceholder = false): void {
     this.transferProgress = null;
+    this.showTransferPlaceholder = keepTransferPlaceholder;
     this.renderTransferProgress();
     this.capture = null;
     this.refreshProtocolMappings();
@@ -1788,7 +1925,14 @@ export class AnalyzerApp {
     for (const protocol of this.protocols) this.clearProtocol(protocol);
     element('capture-name').dataset.i18n = 'capture.empty';
     element('capture-name').textContent = t('capture.empty');
-    element('capture-streams').replaceChildren();
+    if (this.captureAbort) {
+      for (const metric of element('capture-streams').children) {
+        const count = metric.firstElementChild as HTMLElement | null;
+        if (count) count.textContent = '—';
+      }
+    } else {
+      element('capture-streams').replaceChildren();
+    }
     element('duration-label').textContent = '—';
     element('view-range').textContent = '—';
     element('cursor-measurement').textContent = t('wave.hint');
@@ -1890,9 +2034,13 @@ export class AnalyzerApp {
     await this.runProtocols(this.protocols);
   }
   private flushLiveCaptureView(): void {
+    if (this.liveUiFrame) {
+      cancelAnimationFrame(this.liveUiFrame);
+      this.liveUiFrame = 0;
+    }
     if (this.capture) {
       this.renderer.updateCapture(this.capture);
-      this.updateViewport();
+      this.updateViewport(true);
     }
   }
   private scheduleLiveDecode(): void {
@@ -2240,6 +2388,10 @@ export class AnalyzerApp {
     this.showCaptureOutcome();
   }
   cancelTask(update = true): void {
+    if (this.liveUiFrame) {
+      cancelAnimationFrame(this.liveUiFrame);
+      this.liveUiFrame = 0;
+    }
     const cancellingCapture = !!this.captureAbort;
     ++this.version;
     for (const protocol of this.protocols) {
@@ -2380,7 +2532,7 @@ export class AnalyzerApp {
     element('wave-empty').hidden = hideEmpty;
     element('time-axis').hidden = !hasCapture;
     element('capture-heading').classList.toggle('is-empty', !hideEmpty && !this.captureAbort);
-    element('capture-metrics').hidden = !hasCapture;
+    element('capture-metrics').hidden = !hasCapture && !this.captureAbort;
   }
   private renderStatus(): void {
     const message = t(this.statusMessage.key, this.statusMessage.params);
@@ -2460,7 +2612,7 @@ export class AnalyzerApp {
     if (!capture) return;
     delete element('capture-name').dataset.i18n;
     element('capture-name').textContent = capture.nameKey ? t(capture.nameKey) : capture.name;
-    element('duration-label').textContent = formatDuration(this.capturedDuration());
+    element('duration-label').textContent = formatStableDuration(this.capturedDuration());
     const streams = [
       ...((capture.logicChannelCount ?? capture.store.channelCount)
         ? [
@@ -2499,7 +2651,7 @@ export class AnalyzerApp {
         const metric = existing[i] as HTMLElement;
         const count = metric.firstElementChild as HTMLElement;
         const label = metric.lastElementChild as HTMLElement;
-        const countText = t('capture.sampleCount', { count: formatSampleCount(stream.count) });
+        const countText = t('capture.sampleCount', { count: formatStableCount(stream.count) });
         if (count.textContent !== countText) {
           count.textContent = countText;
           count.title = `${numberLabel(stream.count)} ${t('wave.samples')}`;
@@ -2507,7 +2659,7 @@ export class AnalyzerApp {
         const labelText = t('capture.streamTiming', {
           name: stream.name,
           rate: formatRate(stream.rate),
-          duration: formatDuration(Number(stream.count) / stream.rate),
+          duration: formatStableDuration(Number(stream.count) / stream.rate),
         });
         if (label.textContent !== labelText) {
           label.textContent = labelText;
@@ -2520,14 +2672,14 @@ export class AnalyzerApp {
         const metric = document.createElement('span');
         metric.dataset.captureStream = stream.name;
         const count = document.createElement('b');
-        count.textContent = t('capture.sampleCount', { count: formatSampleCount(stream.count) });
+        count.textContent = t('capture.sampleCount', { count: formatStableCount(stream.count) });
         count.title = `${numberLabel(stream.count)} ${t('wave.samples')}`;
         const label = document.createElement('span');
         label.className = 'capture-stream-label';
         label.textContent = t('capture.streamTiming', {
           name: stream.name,
           rate: formatRate(stream.rate),
-          duration: formatDuration(Number(stream.count) / stream.rate),
+          duration: formatStableDuration(Number(stream.count) / stream.rate),
         });
         label.title = label.textContent;
         metric.append(count, label);
@@ -2536,8 +2688,8 @@ export class AnalyzerApp {
     }
     const memoryStatus = element('memory-status');
     const memoryText = t('status.memory', {
-      memory: (captureMemory(capture).totalBytes / 1048576).toFixed(2),
-      ms: capture.loadedMs.toFixed(1),
+      memory: padMetric((captureMemory(capture).totalBytes / 1048576).toFixed(2), 6),
+      ms: padMetric(capture.loadedMs.toFixed(1), 6),
     });
     if (memoryStatus.textContent !== memoryText) {
       memoryStatus.textContent = memoryText;
@@ -2587,11 +2739,14 @@ export class AnalyzerApp {
         ? 'capture.continuousMemory'
         : 'capture.memoryUsage',
       {
-        used: (bytes / 1048576).toFixed(2),
-        duration: formatDuration(
-          Math.max(this.capturedDuration(), Number(samples) / (this.capture?.store.samplerate ?? 1)),
+        used: padMetric((bytes / 1048576).toFixed(2), 6),
+        duration: padMetric(
+          formatStableDuration(
+            Math.max(this.capturedDuration(), Number(samples) / (this.capture?.store.samplerate ?? 1)),
+          ),
+          8,
         ),
-        progress: progress.toFixed(1),
+        progress: padMetric(progress.toFixed(1), 5),
       },
     );
     usage.title = usage.textContent;
@@ -2604,18 +2759,17 @@ export class AnalyzerApp {
       outcome.stopReason === 'error' && outcome.error
         ? { key: 'capture.reason.errorDetail' as const, params: { error: outcome.error } }
         : { key: `capture.reason.${outcome.stopReason}` as const };
-    this.showMessage(
-      {
-        key: 'capture.partial',
-        params: {
-          actual: formatDuration(this.capturedDuration()),
-          target: formatDuration(Number(outcome.targetSamples) / this.capture!.store.samplerate),
-          reason,
-        },
-      },
-      failed,
-    );
-    if (failed && this.state !== 'loading' && this.state !== 'decoding') this.setStatus('error', 'device.captureError');
+    const params = {
+      actual: formatDuration(this.capturedDuration()),
+      target: formatDuration(Number(outcome.targetSamples) / this.capture!.store.samplerate),
+      reason,
+    };
+    if (!failed) {
+      if (this.state === 'ready') this.setStatus('ready', 'capture.partial', params);
+      return;
+    }
+    this.showMessage({ key: 'capture.partial', params }, true);
+    if (this.state !== 'loading' && this.state !== 'decoding') this.setStatus('error', 'device.captureError');
   }
   private refreshLocale(): void {
     this.populateDecoderSelects();
@@ -2632,8 +2786,17 @@ export class AnalyzerApp {
   }
   private renderTransferProgress(): void {
     const progress = this.transferProgress;
-    element('usb-transfer').hidden = !progress;
-    if (!progress) return;
+    const visible = !!progress || (this.showTransferPlaceholder && !!this.captureAbort);
+    element('usb-transfer').hidden = !visible;
+    if (!visible) return;
+    if (!progress) {
+      element('usb-transfer').dataset.i18nAttrs = 'title:capture.usbRateHint';
+      element('usb-transfer').title = t('capture.usbRateHint');
+      element('usb-rate').textContent = '—';
+      element('usb-rate-label').dataset.i18n = 'capture.usbRate';
+      element('usb-rate-label').textContent = t('capture.usbRate');
+      return;
+    }
     const short = progress.complete && progress.elapsedMs < 200;
     const key = progress.complete
       ? short
@@ -2648,7 +2811,7 @@ export class AnalyzerApp {
     element('usb-rate-label').dataset.i18n = key;
     element('usb-rate-label').textContent = t(key);
   }
-  private updateViewport(): void {
+  private updateViewport(forceMetrics = false): void {
     element('waveform').parentElement!.classList.toggle('cursor-mode', this.renderer.cursorMode);
     element('waveform').style.cursor = this.renderer.cursorMode ? 'crosshair' : '';
     element('cursor-toggle').classList.toggle('active', this.renderer.cursorMode);
@@ -2676,8 +2839,12 @@ export class AnalyzerApp {
       element('cursor-measurement').textContent =
         `${t('wave.cursor')}: ${timeLabel(Number(sample - trigger) / rate, resolution)} · ${numberLabel(sample)} ${t('wave.samples')}`;
     }
-    const renderStatus = element('render-status');
-    renderStatus.textContent = t('wave.draw', { ms: this.renderer.metrics().p95Ms.toFixed(1) });
-    renderStatus.title = renderStatus.textContent;
+    const now = performance.now();
+    if (forceMetrics || now - this.lastRenderStatusAt >= 250) {
+      this.lastRenderStatusAt = now;
+      const renderStatus = element('render-status');
+      renderStatus.textContent = t('wave.draw', { ms: padMetric(this.renderer.metrics().p95Ms.toFixed(1), 4) });
+      renderStatus.title = renderStatus.textContent;
+    }
   }
 }

@@ -14,6 +14,7 @@ import type { DecodeRuntime, DecodeRuntimeResult } from './decode-runtime.js';
 import { resultMemory } from '../decoders/definition.js';
 import { DecodeResultStore } from './decode-result-store.js';
 import { SharedCaptureError, SharedChunkReader } from './shared-chunks.js';
+import { SharedRingReader } from './shared-ring.js';
 import type {
   Annotation,
   DecodeChunkRequest,
@@ -25,6 +26,7 @@ import type {
   DecodeQueryAnnotationsRequest,
   DecodeReadCsvRequest,
   DecodeReadFramesRequest,
+  DecodeRingStartRequest,
   DecodeSharedStartRequest,
   DecodeStartRequest,
   DecodeStreamRequest,
@@ -562,7 +564,7 @@ const LIVE_MAX_LAG_SAMPLES = 48_000_000n;
 const LIVE_SATURATED_LAG_SAMPLES = 4_194_304n;
 const LIVE_HEAD_RUNWAY = 2_097_152n;
 const MIN_DECODE_STEP = 16_384n;
-const MAX_DECODE_STEP = 131_072n;
+const MAX_DECODE_STEP = 524_288n;
 
 function trimRollingResults(s: Session, floorStart: bigint, maxAnnotations: number, maxFrames: number): bigint | null {
   if (s.runtime.annotationCount <= maxAnnotations && s.runtime.frameCount <= maxFrames) return null;
@@ -731,6 +733,128 @@ async function consumeWorkerReader(s: Session, edgeInput: string | undefined, ed
     }
   }
 }
+function startRing(s: Session, request: DecodeRingStartRequest): void {
+  if (s.sharedTask) throw new Error('Decode source is already connected');
+  const reader = new SharedRingReader(request.port);
+  s.sharedTask = consumeRing(s, reader, request.channels);
+  void s.sharedTask.catch((error) => {
+    if (session === s) session = null;
+    scope.postMessage({ type: 'error', ...componentFailure(error) });
+  });
+}
+
+async function consumeRing(s: Session, reader: SharedRingReader, selected: Record<string, number>): Promise<void> {
+  try {
+    const init = await reader.waitReady();
+    if (!init) return;
+    const sampleBytes = init.bytesPerSample;
+    const picked: Record<string, number> = {};
+    for (const channel of s.channels) {
+      const bit = selected[channel];
+      if (!Number.isInteger(bit) || bit! < 0 || bit! >= sampleBytes * 8)
+        throw new Error('Invalid rolling decode channel');
+      picked[channel] = bit!;
+    }
+    const maxStep = Number(MAX_DECODE_STEP);
+    const scratch = new Uint8Array(maxStep * sampleBytes);
+    let cursor = s.processed;
+    let step = 131_072n;
+    let lastYield = performance.now();
+    let waitStreak = 0;
+    let retainedInitialized = false;
+    let lastRetainedStart = -1n;
+    const syncRetain = (): void => {
+      if (!s.rolling) return;
+      if (!retainedInitialized || s.retainedStart > lastRetainedStart) {
+        retainedInitialized = true;
+        lastRetainedStart = s.retainedStart;
+        s.runtime.retain?.(s.retainedStart);
+      }
+    };
+    while (true) {
+      const available = reader.availableRange;
+      if (s.rolling) {
+        if (available.end > s.length) s.length = available.end;
+        if (available.start > s.retainedStart) s.retainedStart = available.start;
+        syncRetain();
+      }
+      const limit = s.finishRequested ? (s.finalLength < available.end ? s.finalLength : available.end) : available.end;
+      if (cursor < available.start) {
+        if (s.decodedSamples > 0n) resetAtGap(s);
+        const span = available.end > available.start ? available.end - available.start : 0n;
+        if (s.rolling && !s.finishRequested && span > LIVE_HEAD_RUNWAY) {
+          const runway = span > 8_388_608n ? LIVE_HEAD_RUNWAY : span / 4n;
+          s.processed = cursor = available.end - runway;
+        } else {
+          s.processed = cursor = available.start;
+        }
+        maybePostProgress(s);
+      }
+      if (cursor >= limit) {
+        if (s.finishRequested || (!s.rolling && reader.state !== 'open')) break;
+        maybePostProgress(s);
+        const delay = waitStreak < 5 ? 4 : waitStreak < 10 ? 10 : 16;
+        waitStreak++;
+        await sleepWorkerReader(s, delay);
+        continue;
+      }
+      waitStreak = 0;
+      const countBig = cursor + step < limit ? step : limit - cursor;
+      const count = Number(countBig);
+      const status = reader.copyRangeAbs(cursor, count, scratch);
+      if (status === 'missing-slab') {
+        await sleepWorkerReader(s, 4);
+        continue;
+      }
+      if (status === 'overwritten') {
+        const fresh = reader.availableRange;
+        if (s.decodedSamples > 0n) resetAtGap(s);
+        const span = fresh.end > fresh.start ? fresh.end - fresh.start : 0n;
+        const runway = !s.finishRequested && span > LIVE_HEAD_RUNWAY ? LIVE_HEAD_RUNWAY : span;
+        s.processed = cursor = fresh.end > runway ? fresh.end - runway : fresh.start;
+        continue;
+      }
+      if (s.decodedSamples === 0n && cursor !== s.processed) s.processed = cursor;
+      const chunkStarted = performance.now();
+      await pushPacked(s, cursor, scratch.subarray(0, count * sampleBytes), picked, sampleBytes);
+      const chunkElapsed = performance.now() - chunkStarted;
+      if (chunkElapsed > 10 && step > MIN_DECODE_STEP) step >>= 1n;
+      else if (chunkElapsed < 3 && step < MAX_DECODE_STEP) step <<= 1n;
+      cursor += countBig;
+      if (s.rolling) {
+        const trimCut = trimRollingResults(
+          s,
+          s.retainedStart,
+          s.finishRequested ? MAX_ROLLING_FINAL_ANNOTATIONS : MAX_ROLLING_ANNOTATIONS,
+          s.finishRequested ? MAX_ROLLING_FINAL_FRAMES : MAX_ROLLING_FRAMES,
+        );
+        if (trimCut !== null) s.retainedStart = trimCut;
+        if (!s.finishRequested) {
+          const lag = s.length > cursor ? s.length - cursor : 0n;
+          if ((trimCut !== null && lag > LIVE_SATURATED_LAG_SAMPLES) || lag > LIVE_MAX_LAG_SAMPLES) {
+            const jumpTo = s.length > LIVE_HEAD_RUNWAY ? s.length - LIVE_HEAD_RUNWAY : cursor;
+            if (jumpTo > cursor) {
+              if (s.decodedSamples > 0n) resetAtGap(s);
+              s.processed = cursor = jumpTo;
+            }
+          }
+        }
+      }
+      syncRetain();
+      maybePostProgress(s);
+      if (performance.now() - lastYield >= 8) {
+        const yieldStarted = performance.now();
+        await yieldWorkerTask();
+        s.stages.cooperativeYieldMs += performance.now() - yieldStarted;
+        s.stages.cooperativeYieldCount++;
+        lastYield = performance.now();
+      }
+    }
+  } finally {
+    reader.close();
+  }
+}
+
 async function consumeShared(
   s: Session,
   reader: SharedChunkReader,
@@ -745,7 +869,7 @@ async function consumeShared(
         throw new Error('Invalid shared decode channel');
       picked[channel] = bit!;
     }
-    let sliceSamples = 65_536;
+    let sliceSamples = 131_072;
     let lastYield = performance.now();
     while (true) {
       const part = await reader.next(sliceSamples);
@@ -754,7 +878,7 @@ async function consumeShared(
       await pushPacked(s, part.startSample, part.data, picked, sampleBytes);
       const chunkElapsed = performance.now() - chunkStarted;
       if (chunkElapsed > 10 && sliceSamples > 16_384) sliceSamples >>>= 1;
-      else if (chunkElapsed < 3 && sliceSamples < 131_072) sliceSamples <<= 1;
+      else if (chunkElapsed < 3 && sliceSamples < 524_288) sliceSamples <<= 1;
       maybePostProgress(s);
       if (performance.now() - lastYield >= 8) {
         const yieldStarted = performance.now();
@@ -992,6 +1116,10 @@ async function handle(request: DecodeStreamRequest): Promise<void> {
   }
   if (request.type === 'decode-worker-reader-start') {
     startWorkerReader(session, request);
+    return;
+  }
+  if (request.type === 'decode-ring-start') {
+    startRing(session, request);
     return;
   }
   if (request.type === 'decode-chunk') {

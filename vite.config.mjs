@@ -5,7 +5,7 @@ const server = {
   host: '127.0.0.1',
   port: Number(process.env.PORT ?? 5233),
   strictPort: true,
-  watch: { ignored: ['**/.cache/**'] },
+  watch: { ignored: ['**/.cache/**', '**/dist/**'] },
   headers: {
     'Cross-Origin-Opener-Policy': 'same-origin',
     'Cross-Origin-Embedder-Policy': 'require-corp',

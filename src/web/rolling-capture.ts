@@ -1,6 +1,5 @@
 import { SampleRing } from './sample-ring.js';
-import { RollingWaveformReader } from './rolling-waveform.js';
-import type { DigitalViewRequest, DigitalViewResult } from './digital-view.js';
+import { SharedRingWriter, type SharedRingState } from './shared-ring.js';
 import {
   deviceChannelIndices,
   packedLogicSampleBytes,
@@ -24,9 +23,9 @@ const ceilDiv = (value: bigint, divisor: bigint): bigint =>
 export class RollingSampleStore implements SampleStore {
   readonly channelCount: number;
   readonly sampleBytes: 1 | 2 | 4;
-  private readonly ring: SampleRing;
-  private waveform?: RollingWaveformReader;
+  private readonly ring: SharedRingWriter | null;
   private timeline = 0n;
+  private scratch = new Uint8Array(0);
   constructor(
     readonly capacity: bigint,
     readonly logicChannelCount: number,
@@ -35,24 +34,19 @@ export class RollingSampleStore implements SampleStore {
   ) {
     this.channelCount = channelWidthForProbes(Math.max(1, logicChannelCount));
     this.sampleBytes = logicChannelCount <= 8 ? 1 : logicChannelCount <= 16 ? 2 : 4;
-    this.ring = new SampleRing(Number(capacity), true, budget, this.sampleBytes);
+    this.ring =
+      logicChannelCount > 0
+        ? new SharedRingWriter(Number(capacity), samplerate, this.sampleBytes, logicChannelCount, budget)
+        : null;
   }
   get length(): bigint {
     return minSample(this.capacity, this.timeline);
   }
-  prepareDigitalView(request: DigitalViewRequest): Promise<DigitalViewResult> {
-    this.waveform ??= new RollingWaveformReader(this.ring, this.logicChannelCount, this.samplerate);
-    return this.waveform.read(request);
+  addRingConsumer(port: MessagePort): void {
+    this.ring?.addConsumer(port);
   }
-  queryDiagnostics(): Record<string, number> {
-    const metrics = this.waveform?.diagnostics;
-    return {
-      waveformQueries: metrics?.queries ?? 0,
-      waveformTotalMs: metrics?.totalMs ?? 0,
-      waveformMaxMs: metrics?.maxMs ?? 0,
-      waveformAborted: metrics?.aborted ?? 0,
-      ...this.ring.viewMetrics,
-    };
+  finish(state: Exclude<SharedRingState, 'open'>): void {
+    this.ring?.finish(state);
   }
   get sampleOffset(): bigint {
     return this.timeline - this.length;
@@ -78,59 +72,121 @@ export class RollingSampleStore implements SampleStore {
     });
   }
   appendPacked(chunk: PackedLogicChunk): void {
-    const width = packedLogicSampleBytes(chunk),
-      view = new DataView(chunk.data.buffer, chunk.data.byteOffset, chunk.length * width);
-    if (width === 1) this.ring.append(chunk.data.subarray(0, chunk.length));
-    else if (width === 2 && chunk.data.byteOffset % 2 === 0)
-      this.ring.append(new Uint16Array(chunk.data.buffer, chunk.data.byteOffset, chunk.length));
-    else if (width === 4 && chunk.data.byteOffset % 4 === 0)
-      this.ring.append(new Uint32Array(chunk.data.buffer, chunk.data.byteOffset, chunk.length));
-    else {
-      const words = new Uint32Array(chunk.length);
-      for (let i = 0; i < words.length; i++)
-        words[i] =
-          width === 2
-            ? view.getUint16(i * width, true)
-            : width === 4
-              ? view.getUint32(i * width, true)
-              : view.getUint16(i * width, true) | (view.getUint8(i * width + 2) << 16);
-      this.ring.append(words);
+    const ring = this.ring;
+    if (!ring) {
+      this.timeline += BigInt(chunk.length);
+      return;
     }
-    this.timeline = this.ring.total;
+    const width = packedLogicSampleBytes(chunk);
+    if (width === this.sampleBytes) {
+      ring.appendBytes(chunk.data, chunk.length);
+    } else {
+      const needed = chunk.length * this.sampleBytes;
+      if (this.scratch.byteLength < needed) this.scratch = new Uint8Array(needed);
+      const out = this.scratch;
+      const src = chunk.data;
+      if (width === 3 && this.sampleBytes === 4) {
+        for (let i = 0, s = 0, d = 0; i < chunk.length; i++, s += 3, d += 4) {
+          out[d] = src[s]!;
+          out[d + 1] = src[s + 1]!;
+          out[d + 2] = src[s + 2]!;
+          out[d + 3] = 0;
+        }
+      } else {
+        for (let i = 0; i < chunk.length; i++) {
+          const s = i * width;
+          const d = i * this.sampleBytes;
+          for (let b = 0; b < this.sampleBytes; b++) out[d + b] = b < width ? src[s + b]! : 0;
+        }
+      }
+      ring.appendBytes(out, chunk.length);
+    }
+    this.timeline = ring.total;
   }
   appendChannels(channels: readonly ArrayLike<number>[]): void {
-    const values = new Uint32Array(channels[0]?.length ?? 0);
-    for (let channel = 0; channel < channels.length; channel++)
-      for (let i = 0; i < values.length; i++) values[i] |= channels[channel]![i]! << channel;
-    this.ring.append(values);
-    this.timeline = this.ring.total;
+    const count = channels[0]?.length ?? 0;
+    const ring = this.ring;
+    if (!ring) {
+      this.timeline += BigInt(count);
+      return;
+    }
+    const width = this.sampleBytes;
+    const needed = count * width;
+    if (this.scratch.byteLength < needed) this.scratch = new Uint8Array(needed);
+    const out = this.scratch.subarray(0, needed);
+    out.fill(0);
+    for (let channel = 0; channel < channels.length; channel++) {
+      const src = channels[channel]!;
+      const byte = channel >>> 3;
+      const mask = 1 << (channel & 7);
+      for (let i = 0; i < count; i++) if (src[i]) out[i * width + byte] |= mask;
+    }
+    ring.appendBytes(out, count);
+    this.timeline = ring.total;
   }
   sampleAt(channel: number, index: SampleInput): number {
-    return this.logicChannelCount ? (this.ring.at(Number(sampleIndex(index))) >>> channel) & 1 : 0;
+    if (!this.ring) return 0;
+    return (this.ring.sampleAt(Number(sampleIndex(index))) >>> channel) & 1;
   }
   channelRange(channel: number, start: bigint, end: bigint): Uint8Array {
+    if (!this.ring) return new Uint8Array(Math.max(0, Number(end - start)));
     return this.ring.channelRange(channel, Number(start), Number(end));
-  }
-  decodeEdges(channel: number, start: bigint, end: bigint, limit: number): bigint[] | null {
-    return this.ring.channelEdges(channel, Number(start), Number(end), limit);
   }
   packRange(start: bigint, end: bigint, channels: number): Uint8Array {
     const width = Math.ceil(channels / 8);
+    if (!this.ring) return new Uint8Array(Math.max(0, Number(end - start)) * width);
     return this.ring.copyPacked(Number(start), Number(end), width);
   }
   copyPacked(start: bigint, end: bigint, sampleBytes = this.sampleBytes): Uint8Array {
+    if (!this.ring) return new Uint8Array(Math.max(0, Number(end - start)) * sampleBytes);
     return this.ring.copyPacked(Number(start), Number(end), sampleBytes);
   }
   query(channel: number, startInput: SampleInput, endInput: SampleInput, bins: number): ColumnView {
     const start = maxSample(0n, sampleIndex(startInput)),
       end = minSample(this.length, sampleIndex(endInput));
-    return this.ring.query(channel, Number(start), Number(end), bins, this.logicChannelCount > 0);
+    const low = new Uint8Array(bins).fill(1),
+      high = new Uint8Array(bins),
+      edge = new Uint8Array(bins),
+      packed = new Uint8Array(bins).fill(8);
+    if (this.ring && end > start) {
+      const startNum = Number(start),
+        span = Number(end - start);
+      for (let i = 0; i < bins; i++) {
+        const a = startNum + Math.floor((span * i) / bins);
+        const b = Math.min(Number(end), Math.max(a + 1, startNum + Math.floor((span * (i + 1)) / bins)));
+        let lo = 1,
+          hi = 0,
+          ed = 0;
+        let prev = a > 0 ? this.sampleAt(channel, a - 1) : this.sampleAt(channel, a);
+        for (let s = a; s < b; s++) {
+          const level = this.sampleAt(channel, s);
+          if (level) hi = 1;
+          else lo = 0;
+          if (level !== prev) ed = 1;
+          prev = level;
+        }
+        low[i] = lo;
+        high[i] = hi;
+        edge[i] = ed;
+        packed[i] = hi | (lo << 1) | (ed << 2);
+      }
+    }
+    return { channel, startSample: start, endSample: end, bins, low, high, edge, packed };
   }
   edges(channel: number, start: SampleInput, end: SampleInput): bigint[] {
-    const edges: bigint[] = [],
-      last = Number(minSample(this.length, sampleIndex(end)));
-    for (let i = Number(maxSample(1n, sampleIndex(start))); i < last; i++)
-      if (((this.ring.at(i) ^ this.ring.at(i - 1)) >>> channel) & 1) edges.push(BigInt(i));
+    const edges: bigint[] = [];
+    if (!this.ring) return edges;
+    const last = Number(minSample(this.length, sampleIndex(end)));
+    const first = Number(maxSample(1n, sampleIndex(start)));
+    if (first >= last) return edges;
+    let prev = this.sampleAt(channel, first - 1);
+    for (let i = first; i < last; i++) {
+      const level = this.sampleAt(channel, i);
+      if (level !== prev) {
+        edges.push(BigInt(i));
+        prev = level;
+      }
+    }
     return edges;
   }
   noteGap(_start: SampleInput, _end: SampleInput): void {
@@ -140,20 +196,23 @@ export class RollingSampleStore implements SampleStore {
     return [];
   }
   memory(): MemoryReport {
-    const baseBytes = this.ring.memory(),
-      pyramidBytes = 0;
-    return { baseBytes, pyramidBytes, totalBytes: baseBytes + pyramidBytes, overhead: 0, slackBytes: 0 };
+    const baseBytes = this.ring?.memory() ?? 0;
+    return { baseBytes, pyramidBytes: 0, totalBytes: baseBytes, overhead: 0, slackBytes: 0 };
   }
   snapshot(): RollingSampleStore {
-    const store = new RollingSampleStore(
-      maxSample(1n, this.length),
-      this.logicChannelCount,
-      this.samplerate,
-      this.budget,
-    );
+    const len = this.length;
+    const store = new RollingSampleStore(maxSample(1n, len), this.logicChannelCount, this.samplerate, this.budget);
     try {
-      if (this.logicChannelCount) store.ring.append(this.ring.copy());
-      store.timeline = this.length;
+      if (this.ring && len > 0n) {
+        const chunk = 1_048_576;
+        const total = Number(len);
+        for (let offset = 0; offset < total; offset += chunk) {
+          const end = Math.min(total, offset + chunk);
+          const packed = this.ring.copyPacked(offset, end, this.sampleBytes);
+          store.ring!.appendBytes(packed, end - offset);
+        }
+      }
+      store.timeline = len;
       return store;
     } catch (error) {
       store.dispose();
@@ -161,14 +220,15 @@ export class RollingSampleStore implements SampleStore {
     }
   }
   dispose(): void {
-    this.waveform?.dispose();
-    this.waveform = undefined;
-    this.ring.dispose();
+    this.ring?.dispose();
+    this.scratch = new Uint8Array(0);
   }
 }
 
 class RollingAnalogStore implements AnalogStore {
   readonly ring: SampleRing;
+  private statsCache: { revision: number; start: bigint; length: bigint; stats: [number, number, number] } | null =
+    null;
   constructor(
     readonly samplerate: number,
     capacity: number,
@@ -187,12 +247,27 @@ class RollingAnalogStore implements AnalogStore {
     const offset = this.start - this.ring.offset;
     return this.ring.aggregate(Number(offset + start), Number(offset + end));
   }
+  private fullStats(): [number, number, number] {
+    const start = this.start;
+    const length = this.length;
+    if (
+      this.statsCache &&
+      this.statsCache.revision === this.ring.revision &&
+      this.statsCache.start === start &&
+      this.statsCache.length === length
+    )
+      return this.statsCache.stats;
+    const stats = this.aggregate(0n, length);
+    this.statsCache = { revision: this.ring.revision, start, length, stats };
+    return stats;
+  }
   get range() {
-    const [min, max] = this.length ? this.aggregate() : [0, 0];
-    return this.length ? { min: min!, max: max! } : null;
+    if (!this.length) return null;
+    const [min, max] = this.fullStats();
+    return { min: min!, max: max! };
   }
   get mean(): number | null {
-    return this.length ? this.aggregate()[2] / Number(this.length) : null;
+    return this.length ? this.fullStats()[2] / Number(this.length) : null;
   }
   append(values: ArrayLike<number>): void {
     this.ring.append(values);
@@ -224,6 +299,7 @@ class RollingAnalogStore implements AnalogStore {
     return { totalBytes: this.ring.memory() };
   }
   dispose(): void {
+    this.statsCache = null;
     this.ring.dispose();
   }
 }

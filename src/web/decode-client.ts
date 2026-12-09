@@ -327,17 +327,29 @@ export class DecodeClient {
     }
     if (workerStore) {
       const channel = new MessageChannel();
-      worker.postMessage(
-        {
-          type: 'decode-worker-reader-start',
-          port: channel.port1,
-          channels: Object.fromEntries(channelIndexes),
-          ...(edgeInput === undefined ? {} : { edgeInput }),
-          edgeLimit: DECODE_EDGE_WINDOW_LIMIT,
-        },
-        [channel.port1],
-      );
-      this.readerRelease = workerStore.connectDecodeReader(channel.port2, rolling);
+      if (workerStore.hasSharedRing) {
+        worker.postMessage(
+          {
+            type: 'decode-ring-start',
+            port: channel.port1,
+            channels: Object.fromEntries(channelIndexes),
+          },
+          [channel.port1],
+        );
+        workerStore.connectRingConsumer(channel.port2);
+      } else {
+        worker.postMessage(
+          {
+            type: 'decode-worker-reader-start',
+            port: channel.port1,
+            channels: Object.fromEntries(channelIndexes),
+            ...(edgeInput === undefined ? {} : { edgeInput }),
+            edgeLimit: DECODE_EDGE_WINDOW_LIMIT,
+          },
+          [channel.port1],
+        );
+        this.readerRelease = workerStore.connectDecodeReader(channel.port2, rolling);
+      }
     }
 
     return {
@@ -460,17 +472,29 @@ export class DecodeClient {
     }
     if (workerStore) {
       const channel = new MessageChannel();
-      worker.postMessage(
-        {
-          type: 'decode-worker-reader-start',
-          port: channel.port1,
-          channels: Object.fromEntries(channels),
-          ...(edgeInput === undefined ? {} : { edgeInput }),
-          edgeLimit: DECODE_EDGE_WINDOW_LIMIT,
-        },
-        [channel.port1],
-      );
-      this.readerRelease = workerStore.connectDecodeReader(channel.port2, rolling);
+      if (workerStore.hasSharedRing) {
+        worker.postMessage(
+          {
+            type: 'decode-ring-start',
+            port: channel.port1,
+            channels: Object.fromEntries(channels),
+          },
+          [channel.port1],
+        );
+        workerStore.connectRingConsumer(channel.port2);
+      } else {
+        worker.postMessage(
+          {
+            type: 'decode-worker-reader-start',
+            port: channel.port1,
+            channels: Object.fromEntries(channels),
+            ...(edgeInput === undefined ? {} : { edgeInput }),
+            edgeLimit: DECODE_EDGE_WINDOW_LIMIT,
+          },
+          [channel.port1],
+        );
+        this.readerRelease = workerStore.connectDecodeReader(channel.port2, rolling);
+      }
     }
     return {
       advance: () => (failure ? Promise.reject(failure) : Promise.resolve()),
@@ -564,14 +588,17 @@ export class DecodeClient {
                 ? []
                 : [{ startSample: gap.startSample, endSample: gap.endSample > length ? length : gap.endSample }],
             );
+          const ringOffset = workerStore?.hasSharedRing ? (workerStore.metadata.sampleOffset ?? 0n) : 0n;
+          if (workerStore?.hasSharedRing) this.liveOffset = () => ringOffset;
           worker.postMessage({
             type: 'decode-graph-start',
             nodes: [...nodes],
             sampleRate: capture.store.samplerate,
-            length,
+            length: ringOffset + length,
             channels: channels.map(([key]) => key),
             gaps,
             paged: 'always',
+            ...(ringOffset > 0n ? { startSample: ringOffset } : {}),
           });
           if (packedStore) {
             const channel = new MessageChannel();
@@ -590,6 +617,19 @@ export class DecodeClient {
           }
           if (workerStore) {
             const channel = new MessageChannel();
+            if (workerStore.hasSharedRing) {
+              worker.postMessage(
+                {
+                  type: 'decode-ring-start',
+                  port: channel.port1,
+                  channels: Object.fromEntries(channels),
+                },
+                [channel.port1],
+              );
+              workerStore.connectRingConsumer(channel.port2);
+              worker.postMessage({ type: 'decode-finish', length: ringOffset + length });
+              return;
+            }
             worker.postMessage(
               {
                 type: 'decode-worker-reader-start',
@@ -702,15 +742,18 @@ export class DecodeClient {
                 ? []
                 : [{ startSample: gap.startSample, endSample: gap.endSample > length ? length : gap.endSample }],
             );
+          const ringOffset = workerStore?.hasSharedRing ? (workerStore.metadata.sampleOffset ?? 0n) : 0n;
+          if (workerStore?.hasSharedRing) this.liveOffset = () => ringOffset;
           worker.postMessage({
             type: 'decode-start',
             decoder,
             sampleRate: capture.store.samplerate,
-            length,
+            length: ringOffset + length,
             channels: channelIndexes.map(([key]) => key),
             gaps,
             options,
             paged: 'always',
+            ...(ringOffset > 0n ? { startSample: ringOffset } : {}),
           });
           if (packedStore) {
             const channel = new MessageChannel();
@@ -729,6 +772,19 @@ export class DecodeClient {
           }
           if (workerStore) {
             const channel = new MessageChannel();
+            if (workerStore.hasSharedRing) {
+              worker.postMessage(
+                {
+                  type: 'decode-ring-start',
+                  port: channel.port1,
+                  channels: Object.fromEntries(channelIndexes),
+                },
+                [channel.port1],
+              );
+              workerStore.connectRingConsumer(channel.port2);
+              worker.postMessage({ type: 'decode-finish', length: ringOffset + length });
+              return;
+            }
             worker.postMessage(
               {
                 type: 'decode-worker-reader-start',

@@ -169,12 +169,20 @@ export class WaveformRenderer {
   private queryCalls = 0;
   private queryMaxMs = 0;
   private width = 1000;
+  private cachedScrollWidth = 0;
+  private cachedOverviewWidth = 0;
+  private lastCanvasStyleHeight = '';
+  private lastAxisStyleWidth = '';
+  private lastAxisStyleHeight = '';
+  private lastAxisStyleMarginBottom = '';
+  private lastButtonsSignature = '';
   private palette = readPalette();
+  private readonly canvasContext: CanvasRenderingContext2D;
+  private readonly overviewContext: CanvasRenderingContext2D;
+  private readonly axisContext: CanvasRenderingContext2D | null;
   private readonly frameCanvas = document.createElement('canvas');
   private readonly frameContext = this.frameCanvas.getContext('2d')!;
   private presentedViewport: readonly [bigint, bigint] | null = null;
-  private presentedSamples = 0n;
-  private lastRefreshViewport: readonly [bigint, bigint] | null = null;
   private hoverX: number | null = null;
   private hoverSample: bigint | null = null;
   private hoverResult: { capture: Capture; sample: bigint; length: bigint; values: readonly (number | null)[] } | null =
@@ -185,18 +193,33 @@ export class WaveformRenderer {
     this.palette = readPalette();
     this.schedule();
   };
+  private readonly localeChanged = (): void => {
+    this.lastButtonsSignature = '';
+    this.schedule();
+  };
   readonly gutter = 136;
   constructor(
     readonly canvas: HTMLCanvasElement,
     readonly overview: HTMLCanvasElement,
     readonly axisCanvas?: HTMLCanvasElement,
   ) {
+    this.canvasContext = canvas.getContext('2d')!;
+    this.overviewContext = overview.getContext('2d')!;
+    this.axisContext = axisCanvas?.getContext('2d') ?? null;
     window.addEventListener('hakei:themechange', this.themeChanged);
+    window.addEventListener('hakei:localechange', this.localeChanged);
     const scroll = canvas.parentElement!;
     this.settingsLayer.className = 'wave-row-settings';
     scroll.append(this.settingsLayer);
-    this.observer = new ResizeObserver(() => this.invalidateView());
+    this.cachedScrollWidth = Math.floor(scroll.clientWidth);
+    this.cachedOverviewWidth = Math.floor(overview.clientWidth);
+    this.observer = new ResizeObserver(() => {
+      this.cachedScrollWidth = Math.floor(scroll.clientWidth);
+      this.cachedOverviewWidth = Math.floor(overview.clientWidth);
+      this.invalidateView();
+    });
     this.observer.observe(scroll);
+    this.observer.observe(overview);
     scroll.addEventListener(
       'wheel',
       (event) => {
@@ -341,6 +364,9 @@ export class WaveformRenderer {
   }
   setCapture(capture: Capture, viewport?: readonly [SampleInput, SampleInput]): void {
     this.clearHover();
+    this.lastButtonsSignature = '';
+    this.viewRefresh = null;
+    this.viewRefreshDirty = false;
     this.viewRefreshFailures = 0;
     if (this.viewRefreshRetryTimer !== null) {
       clearTimeout(this.viewRefreshRetryTimer);
@@ -380,6 +406,9 @@ export class WaveformRenderer {
   }
   clearCapture(): void {
     this.clearHover();
+    this.lastButtonsSignature = '';
+    this.viewRefresh = null;
+    this.viewRefreshDirty = false;
     this.viewRefreshFailures = 0;
     if (this.viewRefreshRetryTimer !== null) {
       clearTimeout(this.viewRefreshRetryTimer);
@@ -665,7 +694,31 @@ export class WaveformRenderer {
     ctx.fillStyle = this.palette['label'];
     for (const x of [4, 8]) for (const y of [-4, 0, 4]) ctx.fillRect(x, top + height / 2 + y, 1.5, 1.5);
   }
+  private scrollWidth(): number {
+    return Math.max(300, this.cachedScrollWidth || Math.floor(this.canvas.parentElement?.clientWidth || 1000));
+  }
+  private overviewWidth(): number {
+    return Math.max(1, this.cachedOverviewWidth || Math.floor(this.overview.clientWidth || this.width));
+  }
   private updateSettingsButtons(layout: readonly TimelineLayoutRow[], now: number): void {
+    if (!this.rowMotions.size) {
+      let signature = `${this.rowDrag ? 1 : 0}|${this.gutter}`;
+      for (const row of layout) {
+        const entry = row.entry;
+        if (entry.kind === 'channel')
+          signature += `|c:${entry.id}:${row.top}:${this.capture?.deviceChannels?.logic[entry.id] ?? entry.id}`;
+        else if (entry.kind === 'analog')
+          signature += `|a:${entry.id}:${row.top}:${this.capture?.deviceChannels?.analog[entry.id] ?? entry.id}`;
+        else {
+          const protocol = this.protocols.find((p) => p.id === entry.id);
+          signature += `|p:${entry.id}:${row.top}:${protocol?.name ?? ''}:${protocol?.decoder ?? ''}:${protocol?.collapsed ? 1 : 0}:${protocol?.hiddenRows?.join(',') ?? ''}`;
+        }
+      }
+      if (signature === this.lastButtonsSignature) return;
+      this.lastButtonsSignature = signature;
+    } else {
+      this.lastButtonsSignature = '';
+    }
     const visible = new Set<string>();
     const visibleCollapse = new Set<string>();
     const visibleTracks = new Set<string>();
@@ -868,7 +921,7 @@ export class WaveformRenderer {
           ) => Promise<void>;
         })
       | undefined;
-    const width = Math.max(300, Math.floor(this.canvas.parentElement?.clientWidth || 1000));
+    const width = this.scrollWidth();
     const bins = Math.max(1, width - this.gutter - 16),
       start = this.start,
       end = this.end,
@@ -911,21 +964,10 @@ export class WaveformRenderer {
       this.drawNow();
       return;
     }
-    const viewportChanged =
-      this.lastRefreshViewport !== null &&
-      (this.lastRefreshViewport[0] !== start || this.lastRefreshViewport[1] !== end);
-    this.lastRefreshViewport = [start, end];
     const waitProtocols = (): Promise<void> => {
       if (!protocolTasks.length) return Promise.resolve();
       const decodingActive = this.protocols.some((protocol) => protocol.state === 'decoding');
-      const liveContinuous = capture.acquisition?.mode === 'continuous' && decodingActive;
-      // On the very first non-empty paint while live decoding is active, or while actively
-      // zooming/panning during live continuous decoding, never stall digital waveform rendering.
-      if (
-        tasks.length &&
-        capture.store.length > 0n &&
-        ((this.presentedSamples === 0n && decodingActive) || (liveContinuous && viewportChanged))
-      ) {
+      if (tasks.length && capture.store.length > 0n && decodingActive) {
         void Promise.allSettled(protocolTasks);
         return Promise.resolve();
       }
@@ -936,7 +978,7 @@ export class WaveformRenderer {
           () => undefined,
         ),
         new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, liveContinuous ? 16 : 24);
+          timer = setTimeout(resolve, 16);
         }),
       ]).finally(() => {
         if (timer !== undefined) clearTimeout(timer);
@@ -950,7 +992,11 @@ export class WaveformRenderer {
       )
       .then(({ ready, error }) => {
         if (this.viewRefresh === task) this.viewRefresh = null;
-        if (!this.renderingEnabled || this.capture !== capture) return;
+        if (!this.renderingEnabled) return;
+        if (this.capture !== capture) {
+          if (this.capture && (this.viewRefreshDirty || !this.viewReady)) this.schedule();
+          return;
+        }
         const current = generation === this.viewGeneration && start === this.start && end === this.end;
         if (!ready) {
           const message = error instanceof Error ? error.message : String(error ?? '');
@@ -972,7 +1018,7 @@ export class WaveformRenderer {
           return;
         }
         this.viewRefreshFailures = 0;
-        const currentWidth = Math.max(300, Math.floor(this.canvas.parentElement?.clientWidth || 1000));
+        const currentWidth = this.scrollWidth();
         if (Math.max(1, currentWidth - this.gutter - 16) !== bins) {
           this.schedule();
           return;
@@ -994,12 +1040,16 @@ export class WaveformRenderer {
     }
     const started = performance.now();
     const capture = this.capture;
-    this.width = Math.max(300, Math.floor(this.canvas.parentElement?.clientWidth || 1000));
+    this.width = this.scrollWidth();
     const scrolling = this.scrollDraggedRow(),
       layout = this.rowLayout();
     const height = Math.max(270, this.waveformTop() + layout.reduce((sum, row) => sum + row.height, 0)),
       dpr = window.devicePixelRatio || 1;
-    this.canvas.style.height = height + 'px';
+    const styleHeight = height + 'px';
+    if (this.lastCanvasStyleHeight !== styleHeight) {
+      this.lastCanvasStyleHeight = styleHeight;
+      this.canvas.style.height = styleHeight;
+    }
     const pixelWidth = Math.round(this.width * dpr),
       pixelHeight = Math.round(height * dpr);
     if (this.canvas.width !== pixelWidth || this.canvas.height !== pixelHeight) {
@@ -1023,15 +1073,11 @@ export class WaveformRenderer {
     ctx.fillRect(0, 0, this.width, height);
     if (!capture) {
       this.updateSettingsButtons([], started);
-      if (this.axisCanvas) {
-        const axisCtx = this.axisCanvas.getContext('2d');
-        axisCtx?.clearRect(0, 0, this.axisCanvas.width, this.axisCanvas.height);
+      if (this.axisCanvas && this.axisContext) {
+        this.axisContext.clearRect(0, 0, this.axisCanvas.width, this.axisCanvas.height);
       }
-      const overviewCtx = this.overview.getContext('2d');
-      if (overviewCtx) {
-        overviewCtx.setTransform(1, 0, 0, 1, 0, 0);
-        overviewCtx.clearRect(0, 0, this.overview.width, this.overview.height);
-      }
+      this.overviewContext.setTransform(1, 0, 0, 1, 0, 0);
+      this.overviewContext.clearRect(0, 0, this.overview.width, this.overview.height);
       this.presentFrame();
       return performance.now() - started;
     }
@@ -1097,7 +1143,6 @@ export class WaveformRenderer {
     this.drawAxis(capture, dpr);
     this.drawOverview(capture, dpr);
     this.presentedViewport = [this.start, this.end];
-    if (capture.store.length > 0n) this.presentedSamples = capture.store.length;
     this.refreshHover();
     this.presentFrame();
     const animating = [...this.rowMotions.values()].some((motion) => now - motion.started < this.motionDuration);
@@ -1112,7 +1157,7 @@ export class WaveformRenderer {
     return elapsed;
   }
   private presentFrame(): void {
-    const ctx = this.canvas.getContext('2d')!;
+    const ctx = this.canvasContext;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
     ctx.globalCompositeOperation = 'copy';
@@ -1127,8 +1172,6 @@ export class WaveformRenderer {
     this.hoverSample = null;
     this.hoverResult = null;
     this.presentedViewport = null;
-    this.presentedSamples = 0n;
-    this.lastRefreshViewport = null;
   }
   private moveHover(x: number | null): void {
     this.hoverX = x !== null && x >= this.gutter && x <= this.width - 16 ? x : null;
@@ -1194,6 +1237,7 @@ export class WaveformRenderer {
   private drawHover(ctx: CanvasRenderingContext2D): void {
     const capture = this.capture;
     if (!capture || !this.presentedViewport || this.rowSnapshot) return;
+    if (this.hoverX === null && !this.analogChannels.length) return;
     ctx.save();
     const dpr = window.devicePixelRatio || 1;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1206,6 +1250,10 @@ export class WaveformRenderer {
       ctx.lineTo(this.hoverX, this.canvas.height / dpr);
       ctx.stroke();
       ctx.setLineDash([]);
+    }
+    if (!this.analogChannels.length) {
+      ctx.restore();
+      return;
     }
     ctx.font = '11px ui-monospace, Consolas, monospace';
     ctx.textAlign = 'right';
@@ -1454,19 +1502,43 @@ export class WaveformRenderer {
     lowY: number,
     color: string,
     exactEdges?: bigint[],
-    toX: (sample: bigint) => number = (sample) => this.xAtSample(sample),
+    toX?: (sample: bigint) => number,
   ): void {
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
     ctx.lineWidth = 1;
     ctx.beginPath();
+    const bins = view.bins;
+    const packed = view.packed,
+      highArr = view.high,
+      lowArr = view.low,
+      edgeArr = view.edge;
     const viewSpan = view.endSample - view.startSample;
-    const xAt = (index: number): number => toX(view.startSample + (viewSpan * BigInt(index)) / BigInt(view.bins));
-    for (const high of [true, false]) {
+    const totalSpan = this.end - this.start;
+    const useFast =
+      !toX &&
+      totalSpan > 0n &&
+      totalSpan <= BigInt(Number.MAX_SAFE_INTEGER) &&
+      viewSpan <= BigInt(Number.MAX_SAFE_INTEGER);
+    let originX = 0,
+      binStepX = 0,
+      fastScale = 0;
+    if (useFast) {
+      const plotWidth = Math.max(1, this.width - this.gutter - 16);
+      fastScale = plotWidth / Number(totalSpan);
+      originX = this.gutter + Number(view.startSample - this.start) * fastScale;
+      binStepX = (Number(viewSpan) / bins) * fastScale;
+    }
+    const resolveToX = toX ?? ((sample: bigint): number => this.xAtSample(sample));
+    const xAt = useFast
+      ? (index: number): number => originX + index * binStepX
+      : (index: number): number => resolveToX(view.startSample + (viewSpan * BigInt(index)) / BigInt(bins));
+    for (let pass = 0; pass < 2; pass++) {
+      const high = pass === 0;
       const y = high ? highY : lowY;
       let first = -1;
-      for (let i = 0; i <= view.bins; i++) {
-        const active = i < view.bins && !(view.packed[i] & 8) && (high ? view.high[i] === 1 : view.low[i] === 0);
+      for (let i = 0; i <= bins; i++) {
+        const active = i < bins && !(packed[i]! & 8) && (high ? highArr[i] === 1 : lowArr[i] === 0);
         if (active && first < 0) first = i;
         if (!active && first >= 0) {
           ctx.moveTo(xAt(first), y);
@@ -1476,9 +1548,13 @@ export class WaveformRenderer {
       }
     }
     if (exactEdges) {
-      for (const sample of exactEdges) {
-        const x = Math.round(toX(sample)) + 0.5;
-        if (x >= this.gutter && x <= this.width - 16) {
+      const gutter = this.gutter,
+        rightLimit = this.width - 16,
+        start = this.start;
+      for (let i = 0; i < exactEdges.length; i++) {
+        const sample = exactEdges[i]!;
+        const x = Math.round(useFast ? gutter + Number(sample - start) * fastScale : resolveToX(sample)) + 0.5;
+        if (x >= gutter && x <= rightLimit) {
           ctx.moveTo(x, highY);
           ctx.lineTo(x, lowY);
         }
@@ -1486,12 +1562,14 @@ export class WaveformRenderer {
     }
     ctx.stroke();
     if (!exactEdges) {
+      const spanY = lowY - highY;
       let first = -1;
-      for (let i = 0; i <= view.bins; i++) {
-        const active = i < view.bins && !(view.packed[i] & 8) && view.edge[i] === 1;
+      for (let i = 0; i <= bins; i++) {
+        const active = i < bins && !(packed[i]! & 8) && edgeArr[i] === 1;
         if (active && first < 0) first = i;
         if (!active && first >= 0) {
-          ctx.fillRect(xAt(first), highY, xAt(i) - xAt(first), lowY - highY);
+          const x0 = xAt(first);
+          ctx.fillRect(x0, highY, xAt(i) - x0, spanY);
           first = -1;
         }
       }
@@ -1503,18 +1581,36 @@ export class WaveformRenderer {
     highY: number,
     lowY: number,
     color: string,
-    toX: (sample: bigint) => number = (sample) => this.xAtSample(sample),
+    toX?: (sample: bigint) => number,
   ): void {
-    if (!view.points?.length) return;
+    const points = view.points;
+    if (!points?.length) return;
     ctx.fillStyle = color;
     ctx.beginPath();
-    for (let i = 0; i < view.points.length; i++) {
-      const sample = view.startSample + BigInt(i);
-      const x = toX(sample),
-        y = view.points[i] ? highY : lowY;
-      if (x < this.gutter || x > this.width - 16) continue;
-      ctx.moveTo(x + SAMPLE_POINT_RADIUS, y);
-      ctx.arc(x, y, SAMPLE_POINT_RADIUS, 0, Math.PI * 2);
+    const totalSpan = this.end - this.start;
+    const useFast = !toX && totalSpan > 0n && totalSpan <= BigInt(Number.MAX_SAFE_INTEGER);
+    const gutter = this.gutter,
+      rightLimit = this.width - 16;
+    if (useFast) {
+      const plotWidth = Math.max(1, this.width - gutter - 16);
+      const scale = plotWidth / Number(totalSpan);
+      const originX = gutter + Number(view.startSample - this.start) * scale;
+      for (let i = 0; i < points.length; i++) {
+        const x = originX + i * scale;
+        if (x < gutter || x > rightLimit) continue;
+        const y = points[i] ? highY : lowY;
+        ctx.moveTo(x + SAMPLE_POINT_RADIUS, y);
+        ctx.arc(x, y, SAMPLE_POINT_RADIUS, 0, Math.PI * 2);
+      }
+    } else {
+      const resolveToX = toX ?? ((sample: bigint): number => this.xAtSample(sample));
+      for (let i = 0; i < points.length; i++) {
+        const x = resolveToX(view.startSample + BigInt(i));
+        if (x < gutter || x > rightLimit) continue;
+        const y = points[i] ? highY : lowY;
+        ctx.moveTo(x + SAMPLE_POINT_RADIUS, y);
+        ctx.arc(x, y, SAMPLE_POINT_RADIUS, 0, Math.PI * 2);
+      }
     }
     ctx.fill();
   }
@@ -2027,17 +2123,31 @@ export class WaveformRenderer {
     }
   }
   private drawAxis(capture: Capture, dpr: number): void {
-    const target = this.axisCanvas;
-    if (!target) return;
+    const target = this.axisCanvas,
+      ctx = this.axisContext;
+    if (!target || !ctx) return;
     const height = this.axisHeight();
-    target.style.width = this.width + 'px';
-    target.style.height = height + 'px';
-    target.style.marginBottom = -height + 'px';
-    if (target.width !== Math.round(this.width * dpr) || target.height !== Math.round(height * dpr)) {
-      target.width = Math.round(this.width * dpr);
-      target.height = Math.round(height * dpr);
+    const styleWidth = this.width + 'px';
+    const styleHeight = height + 'px';
+    const styleMarginBottom = -height + 'px';
+    if (this.lastAxisStyleWidth !== styleWidth) {
+      this.lastAxisStyleWidth = styleWidth;
+      target.style.width = styleWidth;
     }
-    const ctx = target.getContext('2d')!;
+    if (this.lastAxisStyleHeight !== styleHeight) {
+      this.lastAxisStyleHeight = styleHeight;
+      target.style.height = styleHeight;
+    }
+    if (this.lastAxisStyleMarginBottom !== styleMarginBottom) {
+      this.lastAxisStyleMarginBottom = styleMarginBottom;
+      target.style.marginBottom = styleMarginBottom;
+    }
+    const pixelWidth = Math.round(this.width * dpr),
+      pixelHeight = Math.round(height * dpr);
+    if (target.width !== pixelWidth || target.height !== pixelHeight) {
+      target.width = pixelWidth;
+      target.height = pixelHeight;
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = this.palette['bg'];
     ctx.fillRect(0, 0, this.width, height);
@@ -2063,13 +2173,15 @@ export class WaveformRenderer {
     this.drawCursor(ctx, height, true);
   }
   private drawOverview(capture: Capture, dpr: number): void {
-    const width = Math.max(1, this.overview.clientWidth || this.width),
+    const width = this.overviewWidth(),
       height = 14;
-    if (this.overview.width !== Math.round(width * dpr) || this.overview.height !== Math.round(height * dpr)) {
-      this.overview.width = Math.round(width * dpr);
-      this.overview.height = Math.round(height * dpr);
+    const pixelWidth = Math.round(width * dpr),
+      pixelHeight = Math.round(height * dpr);
+    if (this.overview.width !== pixelWidth || this.overview.height !== pixelHeight) {
+      this.overview.width = pixelWidth;
+      this.overview.height = pixelHeight;
     }
-    const ctx = this.overview.getContext('2d')!;
+    const ctx = this.overviewContext;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = this.palette['overview-bg'];
     ctx.fillRect(0, 0, width, height);
@@ -2114,6 +2226,7 @@ export class WaveformRenderer {
     this.renderingEnabled = false;
     this.clearHover();
     window.removeEventListener('hakei:themechange', this.themeChanged);
+    window.removeEventListener('hakei:localechange', this.localeChanged);
     this.observer.disconnect();
     this.settleRows();
     cancelAnimationFrame(this.frameRequest);

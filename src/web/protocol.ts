@@ -171,6 +171,11 @@ export interface DecodeWorkerReaderStartRequest {
   edgeInput?: string;
   edgeLimit: number;
 }
+export interface DecodeRingStartRequest {
+  type: 'decode-ring-start';
+  port: MessagePort;
+  channels: Record<string, number>;
+}
 export interface DecodeChunkRequest {
   type: 'decode-chunk';
   startSample: bigint;
@@ -204,6 +209,7 @@ export type DecodeStreamRequest =
   | DecodeSharedStartRequest
   | DecodePackedReaderStartRequest
   | DecodeWorkerReaderStartRequest
+  | DecodeRingStartRequest
   | DecodeChunkRequest
   | DecodeGapRequest
   | DecodeEdgeChunkRequest

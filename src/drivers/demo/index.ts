@@ -16,7 +16,7 @@ import type { RoundtripCase } from '../../build/roundtrip.js';
 import type { SignalWindow } from '../../libhakeidecode/types.js';
 import { DEMO_DEVICE_DESCRIPTOR } from './descriptor.js';
 import {
-  analogValue,
+  fillAnalogSamples,
   parseDemoSignals,
   type DemoAnalogSignal,
   type DemoEncoderSignal,
@@ -116,7 +116,7 @@ function encoderConfig(
     startSample: 0n,
     channels,
     options: { ...source.options, ...signal.options },
-    chunkSamples: [65_536],
+    chunkSamples: [1_048_576],
     minimumPayloadBits: 0,
   };
 }
@@ -132,14 +132,93 @@ function collectWindows(windows: readonly SignalWindow[], sampleRate: number): n
   return end;
 }
 
-function copyPattern(target: Uint8Array, pattern: Uint8Array, start: bigint): void {
-  const offset = Number(start % BigInt(pattern.length));
-  const first = Math.min(target.length, pattern.length - offset);
-  target.set(pattern.subarray(offset, offset + first), 0);
+const MAX_PREPACK_BYTES = 33_554_432;
+const MIN_TILED_BYTES = 65_536;
+const patternCache = new Map<string, Map<number, Uint8Array>>();
+
+function gcd(a: number, b: number): number {
+  let x = a,
+    y = b;
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x;
+}
+
+function lcmBounded(lengths: readonly number[], limit: number): number | null {
+  let acc = 1;
+  for (const len of lengths) {
+    if (len <= 0) return null;
+    const next = (acc / gcd(acc, len)) * len;
+    if (!Number.isSafeInteger(next) || next > limit) return null;
+    acc = next;
+  }
+  return acc;
+}
+
+function buildPackedPattern(
+  logicChannels: readonly number[],
+  patterns: Map<number, Uint8Array>,
+  sampleBytes: 1 | 2 | 3 | 4,
+): { data: Uint8Array; samples: number } | null {
+  const active: Array<{ index: number; pattern: Uint8Array }> = [];
+  for (const [index, physical] of logicChannels.entries()) {
+    const pattern = patterns.get(physical);
+    if (pattern && pattern.length > 0) active.push({ index, pattern });
+  }
+  if (!active.length) {
+    const samples = Math.floor(MIN_TILED_BYTES / sampleBytes);
+    return { data: new Uint8Array(samples * sampleBytes), samples };
+  }
+  const baseSamples = lcmBounded(
+    active.map((entry) => entry.pattern.length),
+    Math.floor(MAX_PREPACK_BYTES / sampleBytes),
+  );
+  if (baseSamples === null) return null;
+  const baseBytes = baseSamples * sampleBytes;
+  const repeats = baseBytes < MIN_TILED_BYTES ? Math.ceil(MIN_TILED_BYTES / baseBytes) : 1;
+  const totalSamples = baseSamples * repeats;
+  const packed = new Uint8Array(totalSamples * sampleBytes);
+  for (const { index, pattern } of active) {
+    const byte = index >>> 3,
+      mask = 1 << (index & 7),
+      plen = pattern.length;
+    if (sampleBytes === 1) {
+      for (let off = 0; off < baseSamples; off += plen) {
+        for (let i = 0; i < plen; i++) if (pattern[i]) packed[off + i]! |= mask;
+      }
+    } else {
+      for (let off = 0; off < baseSamples; off += plen) {
+        for (let i = 0; i < plen; i++) if (pattern[i]) packed[(off + i) * sampleBytes + byte]! |= mask;
+      }
+    }
+  }
+  if (repeats > 1) {
+    const firstTile = packed.subarray(0, baseBytes);
+    for (let r = 1; r < repeats; r++) packed.set(firstTile, r * baseBytes);
+  }
+  return { data: packed, samples: totalSamples };
+}
+
+function copyPackedPattern(
+  target: Uint8Array,
+  packed: Uint8Array,
+  patternSamples: number,
+  startSample: bigint,
+  sampleBytes: number,
+): void {
+  const startOffsetSamples = Number(startSample % BigInt(patternSamples));
+  const startByte = startOffsetSamples * sampleBytes;
+  const totalBytes = target.length;
+  const packedBytes = packed.length;
+  const first = Math.min(totalBytes, packedBytes - startByte);
+  target.set(packed.subarray(startByte, startByte + first), 0);
   let copied = first;
-  while (copied < target.length) {
-    const count = Math.min(pattern.length, target.length - copied);
-    target.set(pattern.subarray(0, count), copied);
+  while (copied < totalBytes) {
+    const count = Math.min(packedBytes, totalBytes - copied);
+    target.set(packed.subarray(0, count), copied);
     copied += count;
   }
 }
@@ -161,6 +240,9 @@ function waitForPace(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 async function encoderPatterns(signal: DemoEncoderSignal, sampleRate: number): Promise<Map<number, Uint8Array>> {
+  const cacheKey = `${signal.decoder}|${signal.caseName}|${sampleRate}|${JSON.stringify(signal.options)}|${JSON.stringify(signal.mapping)}`;
+  const cached = patternCache.get(cacheKey);
+  if (cached) return cached;
   const module = await loadSignalEncoder(signal.decoder);
   const source = [...module.cases({ minimumPayloadBits: 0 })].find(
     (item) => item.kind === 'boundary' && item.name === signal.caseName,
@@ -174,9 +256,17 @@ async function encoderPatterns(signal: DemoEncoderSignal, sampleRate: number): P
   const length = collectWindows(windows, sampleRate);
   if (!length) throw new Error(`Encoder case produced no samples: ${signal.decoder}/${signal.caseName}`);
   const patterns = new Map<number, Uint8Array>();
+  const singleFull = windows.length === 1 && windows[0]!.startSample === 0n && Number(windows[0]!.endSample) === length;
   for (const local of Object.keys(source.channels)) {
     const physical = signal.mapping[local];
     if (physical === undefined) continue;
+    if (singleFull) {
+      const channel = windows[0]!.channel(local);
+      if (!channel) continue;
+      const mat = materializeLogicWindow(channel);
+      patterns.set(physical, mat instanceof Uint8Array ? mat : Uint8Array.from(mat));
+      continue;
+    }
     const output = new Uint8Array(length);
     for (const window of windows) {
       const channel = window.channel(local);
@@ -186,6 +276,8 @@ async function encoderPatterns(signal: DemoEncoderSignal, sampleRate: number): P
     patterns.set(physical, output);
   }
   if (!patterns.size) throw new Error(`Encoder case does not drive its mapped channels: ${signal.decoder}`);
+  patternCache.set(cacheKey, patterns);
+  if (patternCache.size > 16) patternCache.delete(patternCache.keys().next().value!);
   return patterns;
 }
 
@@ -204,7 +296,7 @@ export class DemoDevice implements MultiRateDevice {
       layout: configuration.analogChannels ? ('multi-rate' as const) : ('packed-logic' as const),
       logicSampleBytes: configuration.logicChannels ? logicSampleBytes(configuration.logicChannels) : (1 as const),
       analogSampleBytes: 4 as const,
-      chunkSamples: 65_536,
+      chunkSamples: 1_048_576,
     };
   }
   createMultiRateSource(
@@ -281,10 +373,8 @@ export class DemoDriver implements AsyncIterable<DemoAcquisitionChunk> {
         const buffer = await this.context.acquireBuffer();
         const data = new Float32Array(buffer, 0, count);
         const signal = signals.get(physical);
-        if (signal) {
-          for (let sample = 0; sample < data.length; sample++)
-            data[sample] = analogValue(signal, Number(start) + sample, analogSampleRate);
-        } else data.fill(0);
+        if (signal) fillAnalogSamples(data, signal, Number(start), analogSampleRate);
+        else data.fill(0);
         yield {
           format: 'analog',
           channel: physical,
@@ -300,7 +390,7 @@ export class DemoDriver implements AsyncIterable<DemoAcquisitionChunk> {
         if (elapsed - targetMs > 200) {
           paceOrigin = performance.now();
           pacedSamples = 0;
-        } else if (targetMs - elapsed >= 1) {
+        } else if (targetMs - elapsed >= 4) {
           await waitForPace(targetMs - elapsed, this.context.signal);
         }
       }
@@ -312,8 +402,7 @@ export class DemoDriver implements AsyncIterable<DemoAcquisitionChunk> {
     const analogSignals = this.analogSignals();
     const analogLength = analogSampleCount(length, analogSampleRate, sampleRate);
     const continuous = this.context.mode === 'continuous';
-    const stepSamples = continuous ? Math.max(1, Math.min(chunkSamples, Math.round(sampleRate * 0.02))) : chunkSamples;
-    const values = new Uint8Array(stepSamples);
+    const stepSamples = continuous ? Math.max(1, Math.min(chunkSamples, Math.round(sampleRate * 0.016))) : chunkSamples;
     if (logicChannels.length) {
       const sampleBytes = logicSampleBytes(logicChannels.length),
         encoding =
@@ -324,6 +413,7 @@ export class DemoDriver implements AsyncIterable<DemoAcquisitionChunk> {
               : sampleBytes === 3
                 ? ('raw24' as const)
                 : ('raw32' as const);
+      const prepacked = buildPackedPattern(logicChannels, patterns, sampleBytes);
       let paceOrigin = performance.now();
       let pacedSamples = 0;
       for (let start = 0n; start < length; start += BigInt(stepSamples)) {
@@ -331,15 +421,29 @@ export class DemoDriver implements AsyncIterable<DemoAcquisitionChunk> {
         const count = Number(minSample(BigInt(stepSamples), length - start));
         const buffer = await this.context.acquireBuffer();
         const data = new Uint8Array(buffer, 0, count * sampleBytes);
-        data.fill(0);
-        for (const [index, physical] of logicChannels.entries()) {
-          const pattern = patterns.get(physical);
-          if (!pattern) continue;
-          const slice = values.subarray(0, count);
-          copyPattern(slice, pattern, start);
-          const byte = index >>> 3,
-            mask = 1 << (index & 7);
-          for (let sample = 0; sample < count; sample++) if (slice[sample]) data[sample * sampleBytes + byte] |= mask;
+        if (prepacked) {
+          copyPackedPattern(data, prepacked.data, prepacked.samples, start, sampleBytes);
+        } else {
+          data.fill(0);
+          for (const [index, physical] of logicChannels.entries()) {
+            const pattern = patterns.get(physical);
+            if (!pattern || !pattern.length) continue;
+            const byte = index >>> 3,
+              mask = 1 << (index & 7),
+              plen = pattern.length;
+            let pOff = Number(start % BigInt(plen));
+            let written = 0;
+            while (written < count) {
+              const span = Math.min(count - written, plen - pOff);
+              if (sampleBytes === 1) {
+                for (let i = 0; i < span; i++) if (pattern[pOff + i]) data[written + i]! |= mask;
+              } else {
+                for (let i = 0; i < span; i++) if (pattern[pOff + i]) data[(written + i) * sampleBytes + byte]! |= mask;
+              }
+              written += span;
+              pOff = 0;
+            }
+          }
         }
         yield {
           format: 'packed-logic',
@@ -363,7 +467,7 @@ export class DemoDriver implements AsyncIterable<DemoAcquisitionChunk> {
           if (elapsed - targetMs > 200) {
             paceOrigin = performance.now();
             pacedSamples = 0;
-          } else if (targetMs - elapsed >= 1) {
+          } else if (targetMs - elapsed >= 4) {
             await waitForPace(targetMs - elapsed, this.context.signal);
           }
         }

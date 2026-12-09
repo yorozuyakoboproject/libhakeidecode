@@ -1,10 +1,12 @@
-export const DEFAULT_SHARED_CHUNK_BYTES = 128 * 1024 * 1024;
+export const DEFAULT_SHARED_CHUNK_BYTES = 64 * 1024 * 1024;
 export const SHARED_SUMMARY_GROUP_SAMPLES = 1024;
 export type LogicSampleBytes = 1 | 2 | 3 | 4;
 const HEADER_BYTES = 64;
 const COMMITTED_SAMPLES = 0;
 const VALID_SAMPLES = 1;
 const CHUNK_STATE = 2;
+const COMMIT_NOTIFY_BYTES = 4 * 1024 * 1024;
+const COMMIT_NOTIFY_MS = 12;
 
 export type SharedCaptureState = 'open' | 'complete' | 'stopped' | 'error';
 export interface SharedChunkDescriptor {
@@ -24,6 +26,13 @@ export interface SharedPublisherMetrics {
   readonly bytes: number;
   readonly totalMs: number;
   readonly maxMs: number;
+}
+export interface SharedChunkView {
+  readonly chunk: SharedChunkDescriptor;
+  readonly header: Int32Array;
+  readonly bytes: Uint8Array;
+  readonly words32: Uint32Array;
+  readonly shorts16: Uint16Array;
 }
 export class SharedCaptureError extends Error {
   constructor(
@@ -62,6 +71,16 @@ function checkChunkBytes(chunkBytes: number, bytesPerSample: number): void {
 function sharedHeader(chunk: SharedChunkDescriptor): Int32Array {
   return new Int32Array(chunk.buffer, 0, HEADER_BYTES / 4);
 }
+function makeChunkView(chunk: SharedChunkDescriptor): SharedChunkView {
+  const payloadBytes = chunk.capacitySamples * chunk.bytesPerSample;
+  return {
+    chunk,
+    header: new Int32Array(chunk.buffer, 0, HEADER_BYTES / 4),
+    bytes: new Uint8Array(chunk.buffer, HEADER_BYTES, payloadBytes),
+    words32: new Uint32Array(chunk.buffer, HEADER_BYTES, payloadBytes >>> 2),
+    shorts16: new Uint16Array(chunk.buffer, HEADER_BYTES, payloadBytes >>> 1),
+  };
+}
 export function readPackedSample(data: Uint8Array, sample: number, bytesPerSample: LogicSampleBytes): number {
   const offset = sample * bytesPerSample;
   const value =
@@ -79,14 +98,21 @@ export function normalizePackedSamples(data: Uint8Array, inputBytes: LogicSample
     throw new RangeError('Invalid packed sample normalization');
   const outputBytes = Math.ceil(channels / 8) as LogicSampleBytes;
   if (inputBytes === outputBytes) {
-    const mask = channels === 32 ? 0xffffffff : 2 ** channels - 1;
-    for (let index = 0; index < data.length; index += inputBytes) {
-      let value = readPackedSample(data, index / inputBytes, inputBytes) & mask;
-      for (let byte = 0; byte < inputBytes; byte++) {
-        data[index + byte] = value & 0xff;
-        value >>>= 8;
+    if (channels === outputBytes * 8) return data;
+    const last = outputBytes - 1;
+    const keep = (1 << (channels & 7)) - 1;
+    if (outputBytes === 1) {
+      if (data.byteOffset % 4 === 0 && data.length >= 16) {
+        const words = new Uint32Array(data.buffer, data.byteOffset, data.length >>> 2);
+        const mask4 = (keep * 0x01010101) >>> 0;
+        for (let i = 0; i < words.length; i++) words[i] = words[i]! & mask4;
+        for (let i = words.length << 2; i < data.length; i++) data[i] = data[i]! & keep;
+        return data;
       }
+      for (let i = 0; i < data.length; i++) data[i] = data[i]! & keep;
+      return data;
     }
+    for (let offset = last; offset < data.length; offset += outputBytes) data[offset] = data[offset]! & keep;
     return data;
   }
   const count = data.length / inputBytes,
@@ -110,9 +136,7 @@ export interface SharedChunkProducerOptions {
   readonly bytesPerSample?: number;
   readonly chunkBytes?: number;
   readonly sessionId?: string;
-
   readonly allocate?: (byteLength: number) => SharedArrayBuffer | Promise<SharedArrayBuffer>;
-
   readonly onProgress?: (allocatedBytes: number, publishedSamples: bigint, publisher: SharedPublisherMetrics) => void;
 }
 interface PendingAllocation {
@@ -131,6 +155,9 @@ export class SharedChunkProducer {
   private readonly directory: SharedChunkDescriptor[] = [];
   private readonly consumers = new Set<ConsumerPort>();
   private active: SharedChunkDescriptor | null = null;
+  private activeHeader: Int32Array | null = null;
+  private activeBytes: Uint8Array | null = null;
+  private activeCommitted = 0;
   private prepared: { capacitySamples: number; buffer: SharedArrayBuffer } | null = null;
   private allocation: PendingAllocation | null = null;
   private published = 0n;
@@ -208,19 +235,20 @@ export class SharedChunkProducer {
     if (this.published + BigInt(totalSamples) > this.sampleCount)
       throw new RangeError('Append exceeds requested sample count');
     let sourceOffset = 0;
+    const width = this.bytesPerSample;
     while (sourceOffset < data.byteLength) {
       const chunk = this.active ?? (await this.createChunk());
-      const header = sharedHeader(chunk),
-        committed = Atomics.load(header, COMMITTED_SAMPLES);
-      const capacityBytes = chunk.capacitySamples * this.bytesPerSample;
-      const availableBytes = capacityBytes - committed * this.bytesPerSample;
+      const header = this.activeHeader!;
+      const bytesView = this.activeBytes!;
+      const committed = this.activeCommitted;
+      const capacityBytes = chunk.capacitySamples * width;
+      const availableBytes = capacityBytes - committed * width;
       const countBytes = Math.min(availableBytes, data.byteLength - sourceOffset);
-      const countSamples = countBytes / this.bytesPerSample;
+      const countSamples = countBytes / width;
       const publishStarted = performance.now();
-      new Uint8Array(chunk.buffer, HEADER_BYTES + committed * this.bytesPerSample, countBytes).set(
-        data.subarray(sourceOffset, sourceOffset + countBytes),
-      );
+      bytesView.set(data.subarray(sourceOffset, sourceOffset + countBytes), committed * width);
       const nextCommitted = committed + countSamples;
+      this.activeCommitted = nextCommitted;
       Atomics.store(header, VALID_SAMPLES, nextCommitted);
       Atomics.store(header, COMMITTED_SAMPLES, nextCommitted);
       this.published += BigInt(countSamples);
@@ -235,18 +263,24 @@ export class SharedChunkProducer {
       if (
         !this.notified ||
         nextCommitted === chunk.capacitySamples ||
-        (this.published - this.notified) * BigInt(this.bytesPerSample) >= 262144n
+        (this.published - this.notified) * BigInt(width) >= BigInt(COMMIT_NOTIFY_BYTES)
       )
         this.flushCommit();
-      else if (!this.commitTimer) this.commitTimer = setTimeout(() => this.flushCommit(), 2);
+      else if (!this.commitTimer) this.commitTimer = setTimeout(() => this.flushCommit(), COMMIT_NOTIFY_MS);
       const publishMs = performance.now() - publishStarted;
       this.publisher.calls++;
       this.publisher.bytes += countBytes;
       this.publisher.totalMs += publishMs;
       this.publisher.maxMs = Math.max(this.publisher.maxMs, publishMs);
       this.reportProgress();
-      if (nextCommitted === chunk.capacitySamples) this.active = null;
-      else if (nextCommitted * 4 >= chunk.capacitySamples * 3) this.preallocateNext();
+      if (nextCommitted === chunk.capacitySamples) {
+        this.active = null;
+        this.activeHeader = null;
+        this.activeBytes = null;
+        this.activeCommitted = 0;
+      } else if (nextCommitted * 2 >= chunk.capacitySamples) {
+        this.preallocateNext();
+      }
     }
   }
 
@@ -325,6 +359,9 @@ export class SharedChunkProducer {
     };
     this.directory.push(chunk);
     this.active = chunk;
+    this.activeHeader = new Int32Array(buffer, 0, HEADER_BYTES / 4);
+    this.activeBytes = new Uint8Array(buffer, HEADER_BYTES, capacitySamples * this.bytesPerSample);
+    this.activeCommitted = 0;
     this.broadcast({ type: 'chunk', sessionId: this.sessionId, chunk });
     this.reportProgress();
     return chunk;
@@ -375,8 +412,8 @@ function stateCode(state: SharedCaptureState): number {
 }
 
 export class SharedChunkReader {
-  private readonly chunks = new Map<number, SharedChunkDescriptor>();
-  private readonly orderedChunks: SharedChunkDescriptor[] = [];
+  private readonly chunks = new Map<number, SharedChunkView>();
+  private readonly orderedChunks: SharedChunkView[] = [];
   private cursor = 0n;
   private state: SharedCaptureState = 'open';
   private failure: string | undefined;
@@ -414,14 +451,30 @@ export class SharedChunkReader {
   get readPosition(): bigint {
     return this.cursor;
   }
+  get publishedSamples(): bigint {
+    return this.published;
+  }
   get availableSamples(): bigint {
     return this.published - this.cursor;
   }
   get terminalState(): SharedCaptureState {
     return this.state;
   }
+  get terminalError(): string | undefined {
+    return this.failure;
+  }
   get chunkCount(): number {
     return this.chunks.size;
+  }
+
+  getChunkAt(sample: bigint): { view: SharedChunkView; offset: number; committed: number } | undefined {
+    if (sample < 0n) return undefined;
+    const view = this.findChunk(sample);
+    if (!view) return undefined;
+    const committed = Atomics.load(view.header, COMMITTED_SAMPLES);
+    const offset = Number(sample - view.chunk.startSample);
+    if (offset >= committed) return undefined;
+    return { view, offset, committed };
   }
 
   readRange(startSample: bigint, endSample: bigint): Uint8Array | null {
@@ -429,19 +482,19 @@ export class SharedChunkReader {
     if (startSample === endSample && startSample > this.published) return null;
     const length = endSample - startSample;
     if (length > BigInt(Number.MAX_SAFE_INTEGER)) throw new RangeError('Shared read range is too large');
-    const output = new Uint8Array(Number(length) * this.bytesPerSample);
+    const width = this.bytesPerSample;
+    const output = new Uint8Array(Number(length) * width);
     let destination = 0;
     for (let position = startSample; position < endSample;) {
-      const chunk = this.findChunk(position);
-      if (!chunk) return null;
-      const header = sharedHeader(chunk),
-        committed = Atomics.load(header, COMMITTED_SAMPLES);
-      const offset = Number(position - chunk.startSample);
+      const view = this.findChunk(position);
+      if (!view) return null;
+      const committed = Atomics.load(view.header, COMMITTED_SAMPLES);
+      const offset = Number(position - view.chunk.startSample);
       const available = committed - offset;
       if (available <= 0) return null;
       const count = Math.min(available, Number(endSample - position));
-      const bytes = count * this.bytesPerSample;
-      output.set(new Uint8Array(chunk.buffer, HEADER_BYTES + offset * this.bytesPerSample, bytes), destination);
+      const bytes = count * width;
+      output.set(view.bytes.subarray(offset * width, offset * width + bytes), destination);
       destination += bytes;
       position += BigInt(count);
     }
@@ -450,38 +503,46 @@ export class SharedChunkReader {
 
   readSample(sample: bigint): number | null {
     if (sample < 0n) return null;
-    const chunk = this.findChunk(sample);
-    if (!chunk) return null;
-    const committed = Atomics.load(sharedHeader(chunk), COMMITTED_SAMPLES);
-    const offset = Number(sample - chunk.startSample);
+    const view = this.findChunk(sample);
+    if (!view) return null;
+    const committed = Atomics.load(view.header, COMMITTED_SAMPLES);
+    const offset = Number(sample - view.chunk.startSample);
     if (offset >= committed) return null;
-    return readPackedSample(
-      new Uint8Array(chunk.buffer, HEADER_BYTES + offset * this.bytesPerSample, this.bytesPerSample),
-      0,
-      this.bytesPerSample as LogicSampleBytes,
-    );
+    const width = this.bytesPerSample;
+    if (width === 1) return view.bytes[offset]!;
+    if (width === 2) return view.shorts16[offset]!;
+    if (width === 4) return view.words32[offset]! >>> 0;
+    const byteOffset = offset * 3;
+    return (view.bytes[byteOffset]! | (view.bytes[byteOffset + 1]! << 8) | (view.bytes[byteOffset + 2]! << 16)) >>> 0;
   }
 
   readByte(sample: bigint): number | null {
     return this.readSample(sample);
   }
 
+  async waitForUpdate(onUpdate?: (published: bigint) => void): Promise<bigint> {
+    while (!this.closed && this.state === 'open') {
+      onUpdate?.(this.published);
+      await this.waitForChange();
+    }
+    onUpdate?.(this.published);
+    if (this.state === 'error' || this.state === 'stopped')
+      throw new SharedCaptureError(this.state, this.failure ?? `Capture ${this.state}`);
+    return this.published;
+  }
+
   async next(maxSamples = 1_048_576): Promise<SharedSampleRead | null> {
     if (!Number.isSafeInteger(maxSamples) || maxSamples < 1)
       throw new RangeError('maxSamples must be a positive safe integer');
     while (!this.closed) {
-      const chunk = this.findChunk(this.cursor);
-      if (chunk) {
-        const header = sharedHeader(chunk),
-          committed = Atomics.load(header, COMMITTED_SAMPLES);
-        const offset = Number(this.cursor - chunk.startSample);
+      const view = this.findChunk(this.cursor);
+      if (view) {
+        const committed = Atomics.load(view.header, COMMITTED_SAMPLES);
+        const offset = Number(this.cursor - view.chunk.startSample);
         if (committed > offset) {
           const sampleCount = Math.min(maxSamples, committed - offset);
-          const data = new Uint8Array(
-            chunk.buffer,
-            HEADER_BYTES + offset * chunk.bytesPerSample,
-            sampleCount * chunk.bytesPerSample,
-          );
+          const width = view.chunk.bytesPerSample;
+          const data = view.bytes.subarray(offset * width, (offset + sampleCount) * width);
           const startSample = this.cursor;
           this.cursor += BigInt(sampleCount);
           return { startSample, sampleCount, data };
@@ -516,28 +577,36 @@ export class SharedChunkReader {
     )
       throw new Error('Invalid shared chunk descriptor');
     const previous = this.chunks.get(chunk.id);
-    if (previous && previous.buffer !== chunk.buffer) throw new Error('Shared chunk id was reused');
-    this.chunks.set(chunk.id, chunk);
-    const index = this.orderedChunks.findIndex((item) => item.id === chunk.id);
-    if (index >= 0) this.orderedChunks[index] = chunk;
-    else if (!this.orderedChunks.length || chunk.startSample >= this.orderedChunks.at(-1)!.startSample)
-      this.orderedChunks.push(chunk);
+    if (previous && previous.chunk.buffer !== chunk.buffer) throw new Error('Shared chunk id was reused');
+    if (previous) return;
+    const view = makeChunkView(chunk);
+    this.chunks.set(chunk.id, view);
+    if (!this.orderedChunks.length || chunk.startSample >= this.orderedChunks.at(-1)!.chunk.startSample)
+      this.orderedChunks.push(view);
     else {
-      const at = this.orderedChunks.findIndex((item) => item.startSample > chunk.startSample);
-      if (at < 0) this.orderedChunks.push(chunk);
-      else this.orderedChunks.splice(at, 0, chunk);
+      const at = this.orderedChunks.findIndex((item) => item.chunk.startSample > chunk.startSample);
+      if (at < 0) this.orderedChunks.push(view);
+      else this.orderedChunks.splice(at, 0, view);
     }
   }
-  private findChunk(sample: bigint): SharedChunkDescriptor | undefined {
+  private findChunk(sample: bigint): SharedChunkView | undefined {
+    const chunks = this.orderedChunks;
+    const len = chunks.length;
+    if (len === 1) {
+      const only = chunks[0]!;
+      return sample >= only.chunk.startSample && sample < only.chunk.startSample + BigInt(only.chunk.capacitySamples)
+        ? only
+        : undefined;
+    }
     let low = 0,
-      high = this.orderedChunks.length;
+      high = len;
     while (low < high) {
       const mid = (low + high) >>> 1;
-      if (this.orderedChunks[mid]!.startSample <= sample) low = mid + 1;
+      if (chunks[mid]!.chunk.startSample <= sample) low = mid + 1;
       else high = mid;
     }
-    const chunk = this.orderedChunks[low - 1];
-    return chunk && sample < chunk.startSample + BigInt(chunk.capacitySamples) ? chunk : undefined;
+    const view = chunks[low - 1];
+    return view && sample < view.chunk.startSample + BigInt(view.chunk.capacitySamples) ? view : undefined;
   }
   private waitForChange(): Promise<void> {
     return new Promise((resolve) => this.waiters.add(resolve));

@@ -79,7 +79,7 @@ export class DeviceClient implements DeviceControl {
           ? (Math.ceil(configuration.logicChannels / 8) as 1 | 2 | 3 | 4)
           : (1 as const),
         analogSampleBytes: 4 as const,
-        chunkSamples: 65_536,
+        chunkSamples: 1_048_576,
       }),
     } as unknown as SampleDevice;
   }

@@ -88,11 +88,20 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
       throw new Error('Packed capture requires cross-origin isolation (COOP same-origin and COEP require-corp)');
     this.worker = new Worker(new URL('./acquisition-worker.js', import.meta.url), { type: 'module' });
     let storePort: MessagePort | undefined;
+    let ringViewPort: MessagePort | undefined;
     if (storeCapture) {
       const channel = new MessageChannel();
       storePort = channel.port1;
       const labels = this.channelSelection.logic.map((index) => `D${index}`);
       const analogNames = this.channelSelection.analog.map((index) => `A${index}`);
+      let clientRingViewPort: MessagePort | undefined;
+      const useSharedRing =
+        mode === 'continuous' && configuration.logicChannels > 0 && typeof SharedArrayBuffer !== 'undefined';
+      if (useSharedRing) {
+        const ringChannel = new MessageChannel();
+        ringViewPort = ringChannel.port1;
+        clientRingViewPort = ringChannel.port2;
+      }
       this.captureStore = WorkerCaptureStore.empty(
         this.worker,
         channel.port2,
@@ -100,6 +109,18 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
         configuration.sampleRate,
         labels,
         analogNames,
+        clientRingViewPort,
+        useSharedRing
+          ? (port) => this.worker.postMessage({ type: 'subscribe-ring', port } satisfies AcquisitionRequest, [port])
+          : undefined,
+        () => {
+          this.finished = true;
+          this.closed = true;
+          this.closeWake?.();
+          this.resolveCompletion();
+          this.wake?.();
+          this.wake = null;
+        },
       );
     }
     this.worker.onmessage = ({ data }: MessageEvent<AcquisitionResponse>) => {
@@ -136,12 +157,12 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
         this.onLocalProgress?.();
       } else if (data.type === 'error') this.error = restoreComponentError(data);
       else if (data.type === 'closed') {
+        this.finished = true;
         this.closed = true;
         this.closeWake?.();
         this.resolveCompletion();
       } else {
         this.finished = true;
-        this.resolveCompletion();
       }
       this.wake?.();
       this.wake = null;
@@ -162,6 +183,9 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
       this.wake = null;
     };
     try {
+      const transfer: Transferable[] = [...buffers];
+      if (storePort) transfer.push(storePort);
+      if (ringViewPort) transfer.push(ringViewPort);
       this.worker.postMessage(
         {
           type: 'start',
@@ -171,6 +195,7 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
           chunkSamples,
           buffers,
           ...(storeCapture ? { store: { budgetBytes: DEFAULT_CAPTURE_BUDGET_BYTES }, storePort: storePort! } : {}),
+          ...(ringViewPort ? { ringViewPort } : {}),
           ...(this.shared
             ? {
                 sharedSampleCount: BigInt(configuration.sampleCount),
@@ -179,7 +204,7 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
               }
             : {}),
         } satisfies AcquisitionRequest,
-        storePort ? [...buffers, storePort] : buffers,
+        transfer,
       );
     } catch (error) {
       this.captureStore?.dispose();

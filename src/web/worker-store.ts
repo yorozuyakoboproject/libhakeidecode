@@ -211,8 +211,10 @@ export class WorkerCaptureStore implements SampleStore {
   private nextId = 0;
   private readonly views = new Map<string, DigitalPrepared>();
   private readonly pending = new Map<number, Pending>();
+  private readonly viewPending = new Map<number, Pending>();
   private readonly pendingViews = new Map<string, Promise<void>>();
   private readonly analogs: WorkerAnalogStore[] = [];
+  private ringViewWorker: Worker | null = null;
   private disposed = false;
   private failure: Error | null = null;
 
@@ -220,6 +222,9 @@ export class WorkerCaptureStore implements SampleStore {
     private readonly worker: Worker,
     private readonly port: MessagePort,
     metadata: StoreMetadata,
+    ringViewPort?: MessagePort,
+    private readonly subscribeRing?: (port: MessagePort) => void,
+    private readonly onDispose?: () => void,
   ) {
     this.state = { metadata: copyMetadata(metadata), revision: 0 };
     this.channelCount = metadata.channelCount;
@@ -227,6 +232,18 @@ export class WorkerCaptureStore implements SampleStore {
     this.syncAnalogs();
     port.onmessage = ({ data }: MessageEvent<StoreResponse>) => this.receive(data);
     port.start();
+    if (ringViewPort) {
+      const viewWorker = new Worker(new URL('./rolling-view-worker.js', import.meta.url), { type: 'module' });
+      this.ringViewWorker = viewWorker;
+      viewWorker.onmessage = ({ data }: MessageEvent<StoreResponse>) => this.receiveView(data);
+      viewWorker.onerror = (event) => {
+        event.preventDefault();
+        const error = new Error(event.message || 'Rolling viewport Worker failed');
+        for (const item of this.viewPending.values()) item.reject(error);
+        this.viewPending.clear();
+      };
+      viewWorker.postMessage({ type: 'init', port: ringViewPort }, [ringViewPort]);
+    }
   }
 
   static empty(
@@ -236,8 +253,18 @@ export class WorkerCaptureStore implements SampleStore {
     samplerate: number,
     labels: readonly string[],
     analogNames: readonly string[],
+    ringViewPort?: MessagePort,
+    subscribeRing?: (port: MessagePort) => void,
+    onDispose?: () => void,
   ): WorkerCaptureStore {
-    return new WorkerCaptureStore(worker, port, emptyMetadata(channelCount, samplerate, labels, analogNames));
+    return new WorkerCaptureStore(
+      worker,
+      port,
+      emptyMetadata(channelCount, samplerate, labels, analogNames),
+      ringViewPort,
+      subscribeRing,
+      onDispose,
+    );
   }
 
   get length(): bigint {
@@ -257,6 +284,13 @@ export class WorkerCaptureStore implements SampleStore {
   }
   get analogMetadata(): readonly StoreAnalogMetadata[] {
     return this.state.metadata.analog;
+  }
+  get hasSharedRing(): boolean {
+    return !!this.subscribeRing && !this.disposed;
+  }
+  connectRingConsumer(port: MessagePort): void {
+    if (!this.subscribeRing || this.disposed) throw new Error('Rolling ring consumer is unavailable');
+    this.subscribeRing(port);
   }
   append(_chunk: Uint8Array): void {
     throw new Error('Worker capture storage is read-only on the UI thread');
@@ -309,7 +343,7 @@ export class WorkerCaptureStore implements SampleStore {
     const pendingKey = `${start}:${end}:${bins}:${includeEdges ? 1 : 0}:${revision}:${missing.join(',')}`;
     const existing = this.pendingViews.get(pendingKey);
     if (existing) return existing;
-    const task = this.request({
+    const req: Extract<StoreRequest, { type: 'prepare-digital' }> = {
       type: 'prepare-digital',
       id: this.nextId++,
       channels: missing,
@@ -317,7 +351,8 @@ export class WorkerCaptureStore implements SampleStore {
       endSample: end,
       bins,
       includeEdges,
-    }).then((response) => {
+    };
+    const task = (this.ringViewWorker ? this.requestRingView(req) : this.request(req)).then((response) => {
       if (response.type !== 'prepared-digital') throw new Error('Invalid prepared waveform response');
       for (const result of response.views) {
         this.views.set(keyFor(result.channel, start, end, bins), {
@@ -468,10 +503,15 @@ export class WorkerCaptureStore implements SampleStore {
     if (this.disposed) return;
     this.disposed = true;
     this.port.close();
+    this.ringViewWorker?.terminate();
+    this.ringViewWorker = null;
     this.worker.terminate();
+    this.onDispose?.();
     const error = new DOMException('Capture storage disposed', 'AbortError');
     for (const item of this.pending.values()) item.reject(error);
     this.pending.clear();
+    for (const item of this.viewPending.values()) item.reject(error);
+    this.viewPending.clear();
     this.views.clear();
     this.pendingViews.clear();
     for (const analog of this.analogs) analog.dispose();
@@ -481,6 +521,41 @@ export class WorkerCaptureStore implements SampleStore {
     const metadata = this.state.metadata.analog;
     while (this.analogs.length < metadata.length) this.analogs.push(new WorkerAnalogStore(this, this.analogs.length));
     this.analogs.length = metadata.length;
+  }
+  private requestRingView(request: Extract<StoreRequest, { type: 'prepare-digital' }>): Promise<StoreResponse> {
+    if (this.failure) return Promise.reject(this.failure);
+    if (this.disposed || !this.ringViewWorker)
+      return Promise.reject(new DOMException('Capture storage disposed', 'AbortError'));
+    const worker = this.ringViewWorker;
+    return new Promise((resolve, reject) => {
+      this.viewPending.set(request.id, { resolve, reject });
+      try {
+        worker.postMessage(request);
+      } catch (error) {
+        this.viewPending.delete(request.id);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+  private receiveView(response: StoreResponse): void {
+    if (response.type === 'error') {
+      if (response.id === undefined) {
+        const error = new Error(response.message);
+        for (const item of this.viewPending.values()) item.reject(error);
+        this.viewPending.clear();
+        return;
+      }
+      const pending = this.viewPending.get(response.id);
+      if (!pending) return;
+      this.viewPending.delete(response.id);
+      pending.reject(new Error(response.message));
+      return;
+    }
+    if (response.type !== 'prepared-digital') return;
+    const pending = this.viewPending.get(response.id);
+    if (!pending) return;
+    this.viewPending.delete(response.id);
+    pending.resolve(response);
   }
   private request(request: StoreQueryRequest): Promise<StoreResponse> {
     if (this.failure) return Promise.reject(this.failure);

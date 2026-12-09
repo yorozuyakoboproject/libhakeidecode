@@ -212,3 +212,120 @@ export function analogValue(signal: DemoAnalogSignal, sample: number, sampleRate
       return signal.offset;
   }
 }
+
+export function fillAnalogSamples(
+  data: Float32Array,
+  signal: DemoAnalogSignal,
+  start: number,
+  sampleRate: number,
+): void {
+  const len = data.length;
+  const offset = signal.offset;
+  const amp = signal.amplitude;
+  switch (signal.pattern) {
+    case 'constant':
+      data.fill(offset);
+      return;
+    case 'sine': {
+      const twoPi = Math.PI * 2;
+      const step = signal.frequencyHz / sampleRate;
+      const omega = step * twoPi;
+      const cosStep = Math.cos(omega);
+      const sinStep = Math.sin(omega);
+      const halfAmp = amp * 0.5;
+      const base = offset + halfAmp;
+      for (let i = 0; i < len;) {
+        const blockEnd = Math.min(len, i + 1024);
+        const angle = (((start + i) * step) % 1) * twoPi;
+        let s = Math.sin(angle);
+        let c = Math.cos(angle);
+        for (; i < blockEnd; i++) {
+          data[i] = base + halfAmp * s;
+          const nextS = s * cosStep + c * sinStep;
+          c = c * cosStep - s * sinStep;
+          s = nextS;
+        }
+      }
+      return;
+    }
+    case 'square': {
+      const step = signal.frequencyHz / sampleRate;
+      const high = offset + amp;
+      if (step < 1) {
+        for (let i = 0; i < len;) {
+          const blockEnd = Math.min(len, i + 4096);
+          let phase = ((start + i) * step) % 1;
+          if (phase < 0) phase += 1;
+          for (; i < blockEnd; i++) {
+            data[i] = phase < 0.5 ? high : offset;
+            phase += step;
+            if (phase >= 1) phase -= 1;
+          }
+        }
+      } else {
+        for (let i = 0; i < len; i++) {
+          const cycles = (start + i) * step;
+          data[i] = cycles - Math.floor(cycles) < 0.5 ? high : offset;
+        }
+      }
+      return;
+    }
+    case 'triangle': {
+      const step = signal.frequencyHz / sampleRate;
+      if (step < 1) {
+        for (let i = 0; i < len;) {
+          const blockEnd = Math.min(len, i + 4096);
+          let phase = ((start + i) * step) % 1;
+          if (phase < 0) phase += 1;
+          for (; i < blockEnd; i++) {
+            data[i] = offset + amp * (1 - Math.abs(2 * phase - 1));
+            phase += step;
+            if (phase >= 1) phase -= 1;
+          }
+        }
+      } else {
+        for (let i = 0; i < len; i++) {
+          const cycles = (start + i) * step;
+          const fraction = cycles - Math.floor(cycles);
+          data[i] = offset + amp * (1 - Math.abs(2 * fraction - 1));
+        }
+      }
+      return;
+    }
+    case 'sawtooth': {
+      const step = signal.frequencyHz / sampleRate;
+      if (step < 1) {
+        for (let i = 0; i < len;) {
+          const blockEnd = Math.min(len, i + 4096);
+          let phase = ((start + i) * step) % 1;
+          if (phase < 0) phase += 1;
+          for (; i < blockEnd; i++) {
+            data[i] = offset + amp * phase;
+            phase += step;
+            if (phase >= 1) phase -= 1;
+          }
+        }
+      } else {
+        for (let i = 0; i < len; i++) {
+          const cycles = (start + i) * step;
+          data[i] = offset + amp * (cycles - Math.floor(cycles));
+        }
+      }
+      return;
+    }
+    case 'random': {
+      const seed = signal.seed;
+      for (let i = 0; i < len; i++) {
+        let value = (seed ^ (start + i)) >>> 0;
+        value ^= value >>> 16;
+        value = Math.imul(value, 0x7feb352d);
+        value ^= value >>> 15;
+        value = Math.imul(value, 0x846ca68b);
+        value ^= value >>> 16;
+        value = Math.imul((value >>> 0) ^ (value >>> 16), 0x45d9f3b);
+        data[i] = offset + amp * (((value ^ (value >>> 16)) >>> 0) / 0x1_0000_0000);
+      }
+      return;
+    }
+  }
+}
