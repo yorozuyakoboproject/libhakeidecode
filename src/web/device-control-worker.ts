@@ -36,9 +36,25 @@ scope.onmessage = ({ data }) => {
       else if (data.type === 'transport') {
         if (data.mode === undefined && data.port === undefined) await device.refreshTransport?.();
         else await device.setTransport?.(data.mode ?? device.descriptor.transport?.selected ?? 'auto', data.port);
-      } else if (data.type === 'configure') settings = resolveDeviceConfiguration(device, data.configuration);
-      else if (data.type === 'prepare') {
-        await device.refreshTransport?.();
+      } else if (data.type === 'configure') {
+        settings = resolveDeviceConfiguration(device, data.configuration);
+        if (device.connected !== false) {
+          try {
+            validateDeviceConfiguration(device, settings.configuration);
+            const acquisition = device.getAcquisitionDescription(settings.configuration);
+            if (
+              acquisition.layout === device.layout ||
+              (device.layout === 'multi-rate' && acquisition.layout === 'packed-logic')
+            ) {
+              description = {
+                ...acquisition,
+                worker: { driverId: data.driverId, initialization: device.initialization },
+              };
+            }
+          } catch {}
+        }
+      } else if (data.type === 'prepare') {
+        if (device.descriptor.transport || device.connected === false) await device.refreshTransport?.();
         validateDeviceConfiguration(device, data.configuration);
         const acquisition = device.getAcquisitionDescription(data.configuration);
         if (

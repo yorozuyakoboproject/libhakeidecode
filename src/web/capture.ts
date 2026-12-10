@@ -335,7 +335,8 @@ async function captureSharedWorkerSource(
   publish(false, true);
   try {
     await source.waitForCompletion();
-    if (source.publishedSamples === 0n && !source.errorValue) {
+    if (source.publishedSamples === 0n) {
+      if (source.errorValue) throw source.errorValue;
       if (signal?.aborted) signal.throwIfAborted();
       if (options.stopSignal?.aborted) options.stopSignal.throwIfAborted();
     }
@@ -464,6 +465,7 @@ async function captureLocalWorkerSource(
   publish(false);
   try {
     await source.waitForCompletion();
+    store.setRingLive(false);
     const result = source.localResult;
     if (signal?.aborted) signal.throwIfAborted();
     if (!result) {

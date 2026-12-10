@@ -33,13 +33,17 @@ const WORKBENCH_HTML = `
             ><span data-i18n="device.select">采集设备</span
             ><select id="device-select" data-i18n-attrs="aria-label:device.select"></select
           ></label>
-          <label class="field"
-            ><span data-i18n="capture.mode">采样模式</span
-            ><select id="capture-mode" data-i18n-attrs="aria-label:capture.mode">
+          <div class="field">
+            <span data-i18n="capture.mode">采样模式</span>
+            <select id="capture-mode" class="sr-only" tabindex="-1" aria-hidden="true" data-i18n-attrs="aria-label:capture.mode">
               <option value="single" selected data-i18n="capture.mode.single">单次采样</option>
               <option value="continuous" data-i18n="capture.mode.continuous">连续采样</option>
-            </select></label
-          >
+            </select>
+            <div id="capture-mode-toggle" class="segmented-control" role="group" data-i18n-attrs="aria-label:capture.mode">
+              <button type="button" class="segmented-option active" data-mode="single" aria-pressed="true" data-i18n="capture.mode.single">单次采样</button
+              ><button type="button" class="segmented-option" data-mode="continuous" aria-pressed="false" data-i18n="capture.mode.continuous">连续采样</button>
+            </div>
+          </div>
           <div id="device-connection" hidden>
             <div class="button-row">
               <button id="connect-device" type="button" class="button" data-i18n="device.connect">Connect USB</button
@@ -222,10 +226,14 @@ const WORKBENCH_HTML = `
     <main>
       <div id="message" class="message" role="status" hidden></div>
       <section id="wave-panel" class="wave-panel">
+        <div class="acquiring-bar" aria-hidden="true"></div>
         <div class="panel-toolbar">
           <span class="panel-title"><i class="green-dot"></i><span data-i18n="wave.title">数字波形</span></span>
           <div class="toolbar-controls">
-            <button id="zoom-out" class="icon-button" data-i18n-attrs="title:wave.zoomOut;aria-label:wave.zoomOut">
+            <button id="toolbar-run-capture" type="button" class="button compact primary" data-i18n="device.run">
+              ▶ 开始采集</button
+            ><span class="divider"></span
+            ><button id="zoom-out" class="icon-button" data-i18n-attrs="title:wave.zoomOut;aria-label:wave.zoomOut">
               −</button
             ><button id="zoom-in" class="icon-button" data-i18n-attrs="title:wave.zoomIn;aria-label:wave.zoomIn">
               ＋</button

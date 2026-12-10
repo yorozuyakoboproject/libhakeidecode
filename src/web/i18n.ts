@@ -226,7 +226,7 @@ export const en = {
   'wave.overviewAria': 'Capture overview; drag to pan the viewport',
   'wave.emptyTitle': 'No waveform captured yet',
   'wave.emptyHint': 'Start a capture or drop a .sr / .hakei.json / binary capture file here',
-  'wave.hint': 'Wheel to zoom · Drag anywhere to pan · Cursor button + drag measures a range',
+  'wave.hint': 'Space capture · Wheel zoom · Drag pan · C cursor (edge snap, Alt bypass) · F fit',
   'wave.samples': 'samples',
   'wave.draw': 'Draw p95 {ms} ms',
   'results.binaryOutput': 'Binary output',
@@ -491,7 +491,7 @@ export const zh: Record<keyof typeof en, string> = {
   'wave.overviewAria': '采样概览；拖动平移视口',
   'wave.emptyTitle': '尚未采集波形数据',
   'wave.emptyHint': '点击开始采集，或将 .sr / .hakei.json 等采样文件拖放到此处打开',
-  'wave.hint': '滚轮缩放 · 任意位置拖动平移 · 点击光标后拖动测量区间',
+  'wave.hint': 'Space 采/停 · 滚轮缩放 · 拖动平移 · C 光标测距（吸附边沿，Alt 取消）· F 全览',
   'wave.samples': '采样点',
   'wave.draw': '绘制 p95 {ms} ms',
   'results.binaryOutput': '二进制输出',
@@ -563,8 +563,23 @@ export function t(key: MessageKey, params: MessageParams = {}): string {
     return typeof value === 'object' ? t(value.key, value.params) : String(value);
   });
 }
+let cachedNumberLocale: Locale | null = null;
+let cachedDefaultFormatter: Intl.NumberFormat | null = null;
+const cachedOptionFormatters = new Map<string, Intl.NumberFormat>();
 export function numberLabel(value: number | bigint, options?: Intl.NumberFormatOptions): string {
-  return new Intl.NumberFormat(locale, options).format(value);
+  if (cachedNumberLocale !== locale) {
+    cachedNumberLocale = locale;
+    cachedDefaultFormatter = new Intl.NumberFormat(locale);
+    cachedOptionFormatters.clear();
+  }
+  if (!options) return cachedDefaultFormatter!.format(value);
+  const key = JSON.stringify(options);
+  let formatter = cachedOptionFormatters.get(key);
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(locale, options);
+    cachedOptionFormatters.set(key, formatter);
+  }
+  return formatter.format(value);
 }
 export class UIError extends Error {
   constructor(
@@ -583,12 +598,18 @@ export function errorLabel(error: unknown, category: MessageKey = 'error.decoder
 export function translateDOM(root: ParentNode = document): void {
   for (const node of root.querySelectorAll<HTMLElement>('[data-i18n]')) {
     const key = node.dataset.i18n!;
-    if (hasMessage(key)) node.textContent = t(key);
+    if (hasMessage(key)) {
+      const next = t(key);
+      if (node.textContent !== next) node.textContent = next;
+    }
   }
   for (const node of root.querySelectorAll<HTMLElement>('[data-i18n-attrs]')) {
     for (const pair of node.dataset.i18nAttrs!.split(';')) {
       const [attribute, key] = pair.split(':');
-      if (attribute && key && hasMessage(key)) node.setAttribute(attribute, t(key));
+      if (attribute && key && hasMessage(key)) {
+        const next = t(key);
+        if (node.getAttribute(attribute) !== next) node.setAttribute(attribute, next);
+      }
     }
   }
 }

@@ -131,6 +131,7 @@ export class WaveformRenderer {
   onToggleProtocolCollapse: (id: string) => void = () => {};
   onToggleProtocolRow: (id: string, rowId: string, visible: boolean) => void = () => {};
   private readonly settingsLayer = document.createElement('div');
+  private readonly tooltipEl = document.createElement('div');
   private readonly settingsButtons = new Map<string, HTMLButtonElement>();
   private readonly collapseButtons = new Map<string, HTMLButtonElement>();
   private readonly trackHideButtons = new Map<string, HTMLButtonElement>();
@@ -143,13 +144,25 @@ export class WaveformRenderer {
   private viewGeneration = 0;
   private renderingEnabled = true;
   private frameRequest = 0;
+  private previewFrame = 0;
+  private liveStreamActive = false;
+  private liveStreamFrame = 0;
+  private followTail = false;
+  private userAdjustedViewport = false;
   private readonly observer: ResizeObserver;
   private draggingCursor = false;
   private pointerStart: { x: number; y: number } | null = null;
-  private drag: { x: number; y: number; start: bigint; end: bigint; scrollLeft: number; scrollTop: number } | null =
-    null;
+  private drag: {
+    x: number;
+    y: number;
+    start: bigint;
+    end: bigint;
+    scrollLeft: number;
+    scrollTop: number;
+    axis: 'none' | 'x' | 'y';
+  } | null = null;
   private cursorDrag: 'a' | 'b' | null = null;
-  private cursorRange: { startX: number; moved: boolean } | null = null;
+  private cursorRange: { startX: number; moved: boolean; placedSecond: boolean } | null = null;
   private rowDrag: {
     entry: TimelineRow;
     startY: number;
@@ -162,7 +175,7 @@ export class WaveformRenderer {
   private rowMotions = new Map<string, { from: number; to: number; started: number }>();
   private readonly motionDuration = 200;
   private pointerId: number | null = null;
-  private overviewDrag: { pointerId: number } | null = null;
+  private overviewDrag: { pointerId: number; grabOffsetPx: number } | null = null;
   private timings: number[] = [];
   private queryTimings: number[] = [];
   private queryTotalMs = 0;
@@ -183,8 +196,12 @@ export class WaveformRenderer {
   private readonly frameCanvas = document.createElement('canvas');
   private readonly frameContext = this.frameCanvas.getContext('2d')!;
   private presentedViewport: readonly [bigint, bigint] | null = null;
+  private presentedPlotWidth = 0;
   private hoverX: number | null = null;
+  private hoverY: number | null = null;
   private hoverSample: bigint | null = null;
+  private hoverSnap: { x: number; y: number } | null = null;
+  private lastTooltipKey = '';
   private hoverResult: { capture: Capture; sample: bigint; length: bigint; values: readonly (number | null)[] } | null =
     null;
   private hoverPending = false;
@@ -196,6 +213,9 @@ export class WaveformRenderer {
   private readonly localeChanged = (): void => {
     this.lastButtonsSignature = '';
     this.schedule();
+  };
+  private readonly onScroll = (): void => {
+    if (this.cursorA !== null && this.cursorB !== null && this.capture) this.scheduleHover();
   };
   readonly gutter = 136;
   constructor(
@@ -210,7 +230,10 @@ export class WaveformRenderer {
     window.addEventListener('hakei:localechange', this.localeChanged);
     const scroll = canvas.parentElement!;
     this.settingsLayer.className = 'wave-row-settings';
-    scroll.append(this.settingsLayer);
+    this.tooltipEl.className = 'wave-tooltip';
+    this.tooltipEl.hidden = true;
+    scroll.append(this.settingsLayer, this.tooltipEl);
+    scroll.addEventListener('scroll', this.onScroll, { passive: true });
     this.cachedScrollWidth = Math.floor(scroll.clientWidth);
     this.cachedOverviewWidth = Math.floor(overview.clientWidth);
     this.observer = new ResizeObserver(() => {
@@ -224,12 +247,27 @@ export class WaveformRenderer {
       'wheel',
       (event) => {
         if (!this.capture) return;
-        event.preventDefault();
         const rect = scroll.getBoundingClientRect();
         const x = event.clientX - rect.left + scroll.scrollLeft;
-        this.moveHover(x);
-        const anchor = (x - this.gutter) / (this.width - this.gutter - 16);
-        this.zoom(Math.exp(-Math.max(-200, Math.min(200, event.deltaY)) * 0.006), anchor);
+        const y = event.clientY - rect.top + scroll.scrollTop;
+        const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 400 : 1;
+        const dx = event.deltaX * scale;
+        const dy = event.deltaY * scale;
+        if (!event.ctrlKey && !event.metaKey && (x < this.gutter || event.altKey)) {
+          return;
+        }
+        event.preventDefault();
+        this.moveHover(x, y);
+        const plotWidth = Math.max(1, this.width - this.gutter - 16);
+        if (!event.ctrlKey && !event.metaKey && (event.shiftKey || Math.abs(dx) > Math.abs(dy) * 1.15)) {
+          const deltaPx = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+          const samples = scaleSamples(this.end - this.start, deltaPx / plotWidth);
+          if (samples !== 0n) this.pan(samples);
+          return;
+        }
+        const anchor = (x - this.gutter) / plotWidth;
+        const zoomRate = event.ctrlKey || event.metaKey ? 0.01 : 0.0055;
+        this.zoom(Math.exp(-Math.max(-220, Math.min(220, dy)) * zoomRate), anchor);
       },
       { passive: false },
     );
@@ -239,11 +277,13 @@ export class WaveformRenderer {
       this.pointerId = event.pointerId;
       const rect = target.getBoundingClientRect(),
         x = event.clientX - rect.left,
-        y = event.clientY - rect.top;
+        y = event.clientY - rect.top,
+        scrollEl = this.canvas.parentElement!;
       this.pointerStart = { x, y };
       target.setPointerCapture(event.pointerId);
       const row = this.rowAt(x, y);
       if (row) {
+        this.hideTooltip();
         this.settleRows();
         this.rowDrag = {
           entry: row.entry,
@@ -258,28 +298,34 @@ export class WaveformRenderer {
       }
       if (x < this.gutter) return;
       if (this.cursorMode) {
-        const sample = minSample(this.capture.store.length - 1n, this.sampleAtX(event.offsetX));
-        this.cursorA = sample;
-        this.cursorB = null;
-        this.cursorRange = { startX: event.clientX, moved: false };
+        const snapped = this.cursorSampleAt(x, y, event.altKey);
+        const placeSecond = this.cursorA !== null && this.cursorB === null;
+        if (placeSecond) this.cursorB = snapped;
+        else {
+          this.cursorA = snapped;
+          this.cursorB = null;
+        }
+        this.cursorRange = { startX: event.clientX, moved: false, placedSecond: placeSecond };
         this.draggingCursor = true;
         this.onChange();
         this.schedule();
       } else {
-        this.cursorDrag = this.nearestCursor(event.offsetX, event.offsetY < this.axisHeight());
+        const inAxis = y - scrollEl.scrollTop < this.axisHeight();
+        this.cursorDrag = this.nearestCursor(x, inAxis);
         if (this.cursorDrag) {
           this.draggingCursor = true;
-          this.setCursor(event.offsetX, this.cursorDrag);
+          this.setCursor(x, this.cursorDrag, y, event.altKey);
         } else {
-          const scroll = this.canvas.parentElement!;
           this.drag = {
             x: event.clientX,
             y: event.clientY,
             start: this.start,
             end: this.end,
-            scrollLeft: scroll.scrollLeft,
-            scrollTop: scroll.scrollTop,
+            scrollLeft: scrollEl.scrollLeft,
+            scrollTop: scrollEl.scrollTop,
+            axis: 'none',
           };
+          target.style.cursor = 'grabbing';
         }
       }
     });
@@ -287,9 +333,15 @@ export class WaveformRenderer {
       const rect = target.getBoundingClientRect(),
         x = event.clientX - rect.left,
         y = event.clientY - rect.top;
-      this.moveHover(x);
+      this.moveHover(x, y);
       if (this.pointerId === null) {
-        target.style.cursor = this.rowAt(x, y) ? 'grab' : this.cursorMode ? 'crosshair' : 'grab';
+        if (!this.capture) return;
+        const scrollEl = this.canvas.parentElement!;
+        if (this.rowAt(x, y)) target.style.cursor = 'grab';
+        else if (this.cursorMode) target.style.cursor = 'crosshair';
+        else if (this.nearestCursor(x, y - scrollEl.scrollTop < this.axisHeight())) target.style.cursor = 'ew-resize';
+        else if (this.annotationAt(x, y)) target.style.cursor = 'pointer';
+        else target.style.cursor = 'grab';
         return;
       }
       if (this.pointerId !== event.pointerId) return;
@@ -306,18 +358,29 @@ export class WaveformRenderer {
           this.schedule();
         }
       } else if (this.cursorRange) {
-        if (Math.abs(event.clientX - this.cursorRange.startX) >= 3) this.cursorRange.moved = true;
-        if (this.cursorRange.moved) this.setCursor(event.offsetX, 'b');
-      } else if (this.draggingCursor && this.cursorDrag) this.setCursor(event.offsetX, this.cursorDrag);
+        if (Math.abs(event.clientX - this.cursorRange.startX) >= 3) {
+          if (!this.cursorRange.moved && this.cursorRange.placedSecond) {
+            this.cursorA = this.cursorSampleAt(this.pointerStart?.x ?? x, this.pointerStart?.y ?? y, event.altKey);
+          }
+          this.cursorRange.moved = true;
+        }
+        if (this.cursorRange.moved) this.setCursor(x, 'b', y, event.altKey);
+      } else if (this.draggingCursor && this.cursorDrag) this.setCursor(x, this.cursorDrag, y, event.altKey);
       else if (this.drag) {
-        const amount = scaleSamples(
-          this.drag.end - this.drag.start,
-          (this.drag.x - event.clientX) / (this.width - this.gutter - 16),
-        );
-        this.setViewport(this.drag.start + amount, this.drag.end + amount);
-        const scroll = this.canvas.parentElement!;
-        scroll.scrollLeft = Math.max(0, this.drag.scrollLeft + this.drag.x - event.clientX);
-        scroll.scrollTop = Math.max(0, this.drag.scrollTop + this.drag.y - event.clientY);
+        const dx = this.drag.x - event.clientX;
+        const dy = this.drag.y - event.clientY;
+        const scrollEl = this.canvas.parentElement!;
+        const canScrollY = scrollEl.scrollHeight > scrollEl.clientHeight + 2;
+        if (this.drag.axis === 'none' && (Math.abs(dx) >= 5 || Math.abs(dy) >= 5)) {
+          this.drag.axis = canScrollY && Math.abs(dy) > Math.abs(dx) * 1.45 ? 'y' : 'x';
+        }
+        if (this.drag.axis !== 'y') {
+          const amount = scaleSamples(this.drag.end - this.drag.start, dx / Math.max(1, this.width - this.gutter - 16));
+          this.setViewport(this.drag.start + amount, this.drag.end + amount);
+        }
+        if (this.drag.axis === 'y') {
+          scrollEl.scrollTop = Math.max(0, this.drag.scrollTop + dy);
+        }
       }
     });
     target.addEventListener('pointerup', (event) => {
@@ -326,7 +389,7 @@ export class WaveformRenderer {
       const rect = target.getBoundingClientRect(),
         x = event.clientX - rect.left,
         y = event.clientY - rect.top;
-      if (this.cursorRange?.moved) this.setCursor(event.offsetX, 'b');
+      if (this.cursorRange?.moved) this.setCursor(x, 'b', y, event.altKey);
       if (
         begin &&
         !this.draggingCursor &&
@@ -339,15 +402,24 @@ export class WaveformRenderer {
       if (target.hasPointerCapture(event.pointerId)) target.releasePointerCapture(event.pointerId);
     });
     target.addEventListener('pointercancel', () => this.finishPointer(target));
-    target.addEventListener('pointerleave', () => this.moveHover(null));
+    target.addEventListener('pointerleave', () => this.moveHover(null, null));
     target.addEventListener('lostpointercapture', () => {
       if (this.pointerId !== null) this.finishPointer(target);
     });
     overview.addEventListener('pointerdown', (event) => {
       if (!this.capture || event.button !== 0) return;
       overview.setPointerCapture(event.pointerId);
-      this.overviewDrag = { pointerId: event.pointerId };
-      this.moveOverview(event);
+      const rect = overview.getBoundingClientRect();
+      const x = Math.max(0, Math.min(rect.width, event.clientX - rect.left));
+      const length = this.viewLength(this.capture);
+      const startX = sampleRatio(this.start, length) * rect.width;
+      const endX = sampleRatio(this.end, length) * rect.width;
+      const selectionWidth = Math.min(rect.width, Math.max(10, endX - startX));
+      const left = Math.max(0, Math.min(rect.width - selectionWidth, (startX + endX - selectionWidth) / 2));
+      const inside = x >= left && x <= left + selectionWidth;
+      const grabOffsetPx = inside ? x - (left + selectionWidth / 2) : 0;
+      this.overviewDrag = { pointerId: event.pointerId, grabOffsetPx };
+      if (!inside) this.moveOverview(event);
     });
     overview.addEventListener('pointermove', (event) => {
       if (this.overviewDrag?.pointerId === event.pointerId) this.moveOverview(event);
@@ -361,10 +433,15 @@ export class WaveformRenderer {
     overview.addEventListener('lostpointercapture', () => {
       this.overviewDrag = null;
     });
+    overview.addEventListener('dblclick', () => {
+      if (this.capture) this.fit();
+    });
   }
   setCapture(capture: Capture, viewport?: readonly [SampleInput, SampleInput]): void {
     this.clearHover();
     this.lastButtonsSignature = '';
+    this.presentedViewport = null;
+    this.presentedPlotWidth = 0;
     this.viewRefresh = null;
     this.viewRefreshDirty = false;
     this.viewRefreshFailures = 0;
@@ -402,11 +479,48 @@ export class WaveformRenderer {
         }
       } catch {}
     }
-    this.applyViewport(start, end);
+    this.followTail = false;
+    this.userAdjustedViewport = start !== 0n || end !== limit;
+    this.applyViewport(start, end, false);
+  }
+  get viewportModified(): boolean {
+    return this.userAdjustedViewport;
+  }
+  get isFollowingTail(): boolean {
+    return this.followTail;
+  }
+  setContinuousFollow(active: boolean, userZoomed = this.userAdjustedViewport): void {
+    this.followTail = active;
+    this.userAdjustedViewport = userZoomed;
+    if (active && this.capture) this.syncLiveTail(this.capture);
+  }
+  finishCapture(capture: Capture): void {
+    this.setLiveCapture(false);
+    this.followTail = false;
+    this.capture = capture;
+    const actual = this.viewLength(capture);
+    if (actual <= 0n) {
+      this.schedule();
+      return;
+    }
+    if (!this.userAdjustedViewport) {
+      if (this.start !== 0n || this.end !== actual) {
+        this.applyViewport(0n, actual, false);
+        return;
+      }
+    } else if (this.end > actual) {
+      const span = maxSample(minSample(MIN_VIEW_SAMPLES, actual), minSample(actual, this.end - this.start));
+      const nextStart = maxSample(0n, actual - span);
+      this.applyViewport(nextStart, nextStart + span, false);
+      return;
+    }
+    this.schedule();
   }
   clearCapture(): void {
     this.clearHover();
     this.lastButtonsSignature = '';
+    this.presentedViewport = null;
+    this.presentedPlotWidth = 0;
     this.viewRefresh = null;
     this.viewRefreshDirty = false;
     this.viewRefreshFailures = 0;
@@ -422,6 +536,8 @@ export class WaveformRenderer {
     this.rowOrder = [];
     this.start = 0n;
     this.end = 1n;
+    this.followTail = false;
+    this.userAdjustedViewport = false;
     this.cursorA = null;
     this.cursorB = null;
     this.cursorMode = false;
@@ -430,12 +546,59 @@ export class WaveformRenderer {
     this.schedule();
     this.onChange();
   }
+  freezeForCapture(): void {
+    this.clearHover();
+    this.presentedViewport = null;
+    this.presentedPlotWidth = 0;
+    this.viewRefresh = null;
+    this.viewRefreshDirty = false;
+    this.viewRefreshFailures = 0;
+    if (this.viewRefreshRetryTimer !== null) {
+      clearTimeout(this.viewRefreshRetryTimer);
+      this.viewRefreshRetryTimer = null;
+    }
+    if (this.frameRequest) {
+      cancelAnimationFrame(this.frameRequest);
+      this.frameRequest = 0;
+    }
+    if (this.previewFrame) {
+      cancelAnimationFrame(this.previewFrame);
+      this.previewFrame = 0;
+    }
+    this.pending = false;
+    this.capture = null;
+    this.viewGeneration++;
+    this.viewReady = true;
+  }
 
   updateCapture(capture: Capture): void {
     this.capture = capture;
-    if (capture.acquisition?.mode === 'continuous') this.hoverResult = null;
-    if (this.end > this.viewLength(capture)) this.applyViewport(this.start, this.end);
+    if (capture.acquisition?.mode === 'continuous') {
+      this.hoverResult = null;
+      this.syncLiveTail(capture);
+    }
+    if (this.end > this.viewLength(capture)) this.applyViewport(this.start, this.end, false);
     else this.schedule();
+  }
+  private syncLiveTail(capture: Capture): void {
+    if (!this.followTail || capture.acquisition?.mode !== 'continuous') return;
+    const target = this.viewLength(capture);
+    if (target <= 0n) return;
+    const span = maxSample(minSample(MIN_VIEW_SAMPLES, target), minSample(target, this.end - this.start));
+    const liveLength = capture.store.length;
+    let nextStart: bigint, nextEnd: bigint;
+    if (liveLength <= span) {
+      nextStart = 0n;
+      nextEnd = span;
+    } else {
+      nextEnd = minSample(target, liveLength);
+      nextStart = maxSample(0n, nextEnd - span);
+    }
+    if (nextStart !== this.start || nextEnd !== this.end) {
+      this.start = nextStart;
+      this.end = nextEnd;
+      this.onChange();
+    }
   }
   setAnalogSettings(channel: number, settings: AnalogSettings): void {
     if (!this.analogSettings[channel]) throw new RangeError('Analog channel out of range');
@@ -451,9 +614,35 @@ export class WaveformRenderer {
     this.schedule();
   }
   setViewport(startInput: SampleInput, endInput: SampleInput): void {
-    this.applyViewport(startInput, endInput);
+    this.applyViewport(startInput, endInput, true);
   }
-  private applyViewport(startInput: SampleInput, endInput: SampleInput): void {
+  setLiveCapture(active: boolean): void {
+    this.liveStreamActive = active;
+    if (!active) {
+      if (this.liveStreamFrame) {
+        cancelAnimationFrame(this.liveStreamFrame);
+        this.liveStreamFrame = 0;
+      }
+      return;
+    }
+    if (this.liveStreamFrame) return;
+    const tick = () => {
+      this.liveStreamFrame = 0;
+      if (!this.liveStreamActive) return;
+      if (this.renderingEnabled && this.capture?.acquisition?.mode === 'continuous') {
+        if (!this.viewRefresh) this.refreshView();
+        else this.viewRefreshDirty = true;
+      }
+      this.liveStreamFrame = requestAnimationFrame(tick);
+    };
+    this.liveStreamFrame = requestAnimationFrame(tick);
+  }
+  hoverAnchor(): number {
+    if (this.hoverX === null) return 0.5;
+    const plotWidth = Math.max(1, this.width - this.gutter - 16);
+    return Math.max(0, Math.min(1, (this.hoverX - this.gutter) / plotWidth));
+  }
+  private applyViewport(startInput: SampleInput, endInput: SampleInput, fromUser = false): void {
     if (!this.capture) return;
     let start: bigint, end: bigint;
     try {
@@ -467,11 +656,102 @@ export class WaveformRenderer {
     const nextStart = maxSample(0n, minSample(length - span, start)),
       nextEnd = nextStart + span,
       changed = nextStart !== this.start || nextEnd !== this.end;
+    if (fromUser) {
+      this.userAdjustedViewport = nextStart !== 0n || nextEnd < length;
+      if (this.liveStreamActive && this.capture.acquisition?.mode === 'continuous') {
+        const liveEdge = maxSample(span, minSample(length, this.capture.store.length));
+        const tolerance = maxSample(1n, span / 100n);
+        this.followTail = nextEnd + tolerance >= liveEdge;
+      }
+    }
     this.start = nextStart;
     this.end = nextEnd;
     this.onChange();
-    if (changed) this.invalidateView();
-    else this.schedule();
+    if (changed) {
+      this.invalidateView();
+      this.schedulePreview();
+    } else this.schedule();
+  }
+  private schedulePreview(): void {
+    if (
+      this.previewFrame ||
+      !this.renderingEnabled ||
+      !this.capture ||
+      !this.presentedViewport ||
+      !this.presentedPlotWidth ||
+      this.rowDrag?.moved
+    )
+      return;
+    this.previewFrame = requestAnimationFrame(() => {
+      this.previewFrame = 0;
+      this.drawPreview();
+    });
+  }
+  private drawPreview(): void {
+    const capture = this.capture,
+      prev = this.presentedViewport;
+    if (
+      !capture ||
+      !prev ||
+      !this.renderingEnabled ||
+      this.viewReady ||
+      !this.frameCanvas.width ||
+      !this.frameCanvas.height
+    )
+      return;
+    const oldSpan = Number(prev[1] - prev[0]);
+    const newSpan = Number(this.end - this.start);
+    if (!(oldSpan > 0) || !(newSpan > 0)) return;
+    const dpr = window.devicePixelRatio || 1;
+    const width = this.width;
+    const height = this.canvas.height / dpr;
+    const plotWidth = Math.max(1, width - this.gutter - 16);
+    const dstX = this.gutter + (Number(prev[0] - this.start) / newSpan) * plotWidth;
+    const dstW = (oldSpan / newSpan) * plotWidth;
+    const overlapLeft = Math.max(this.gutter, dstX);
+    const overlapRight = Math.min(this.gutter + plotWidth, dstX + dstW);
+    if (overlapRight - overlapLeft < plotWidth * 0.15) return;
+    const ctx = this.canvasContext;
+    ctx.save();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = this.palette['bg'];
+    ctx.fillRect(0, 0, width, height);
+    // Keep gutter razor-sharp 1:1
+    ctx.drawImage(
+      this.frameCanvas,
+      0,
+      0,
+      Math.round(this.gutter * dpr),
+      this.frameCanvas.height,
+      0,
+      0,
+      this.gutter,
+      height,
+    );
+    // Re-project plot region instantly
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(this.gutter, this.axisHeight(), plotWidth, height - this.axisHeight());
+    ctx.clip();
+    if (dstW > 0.5 && dstW < plotWidth * 1000) {
+      ctx.drawImage(
+        this.frameCanvas,
+        Math.round(this.gutter * dpr),
+        Math.round(this.axisHeight() * dpr),
+        Math.round(this.presentedPlotWidth * dpr),
+        Math.max(1, this.frameCanvas.height - Math.round(this.axisHeight() * dpr)),
+        dstX,
+        this.axisHeight(),
+        dstW,
+        height - this.axisHeight(),
+      );
+    }
+    ctx.restore();
+    this.drawCursor(ctx, height, !this.axisCanvas);
+    ctx.restore();
+    this.drawAxis(capture, dpr);
+    this.drawOverview(capture, dpr);
+    this.drawHover(ctx);
   }
   private invalidateView(): void {
     this.viewGeneration++;
@@ -479,12 +759,23 @@ export class WaveformRenderer {
     this.schedule();
   }
   zoom(factor: number, anchor = 0.5): void {
-    if (!(factor > 0) || !Number.isFinite(factor)) return;
-    const bounded = Math.max(0, Math.min(1, anchor)),
-      span = this.end - this.start;
-    const point = this.start + scaleSamples(span, bounded),
-      scaled = scaleSamples(span, 1 / factor);
+    if (!(factor > 0) || !Number.isFinite(factor) || !this.capture) return;
+    const span = this.end - this.start;
+    const scaled = scaleSamples(span, 1 / factor);
     const next = factor < 1 ? maxSample(span + 1n, scaled) : maxSample(1n, scaled);
+    if (this.liveStreamActive && this.followTail && this.capture.acquisition?.mode === 'continuous') {
+      const target = this.viewLength(this.capture);
+      const boundedSpan = maxSample(minSample(MIN_VIEW_SAMPLES, target), minSample(target, next));
+      const liveLength = this.capture.store.length;
+      const nextEnd = liveLength <= boundedSpan ? boundedSpan : minSample(target, liveLength);
+      const nextStart = maxSample(0n, nextEnd - boundedSpan);
+      this.userAdjustedViewport = boundedSpan < target;
+      this.followTail = true;
+      this.applyViewport(nextStart, nextEnd, false);
+      return;
+    }
+    const bounded = Math.max(0, Math.min(1, anchor));
+    const point = this.start + scaleSamples(span, bounded);
     const start = point - scaleSamples(next, bounded);
     this.setViewport(start, start + next);
   }
@@ -493,7 +784,10 @@ export class WaveformRenderer {
     this.setViewport(this.start + delta, this.end + delta);
   }
   fit(): void {
-    if (this.capture) this.setViewport(0n, this.viewLength(this.capture));
+    if (!this.capture) return;
+    this.userAdjustedViewport = false;
+    if (this.liveStreamActive && this.capture.acquisition?.mode === 'continuous') this.followTail = true;
+    this.applyViewport(0n, this.viewLength(this.capture), false);
   }
   focus(ss: bigint, es: bigint): void {
     const pad = maxSample(32n, ((es - ss) * 3n) / 2n);
@@ -523,16 +817,49 @@ export class WaveformRenderer {
       ? capture.acquisition.targetSamples
       : (capture?.store.length ?? 0n);
   }
-  private setCursor(x: number, which: 'a' | 'b' = 'a'): void {
+  private cursorSampleAt(x: number, y: number, bypassSnap = false): bigint {
+    const capture = this.capture!;
+    const raw = minSample(maxSample(0n, capture.store.length - 1n), this.sampleAtX(x));
+    this.hoverSnap = null;
+    if (bypassSnap || !capture.store.length) return raw;
+    const plotWidth = Math.max(1, this.width - this.gutter - 16);
+    if (this.end - this.start >= BigInt(plotWidth * 2)) return raw;
+    const layout = this.rowLayout();
+    const hoveredRow = layout.find((row) => row.entry.kind === 'channel' && y >= row.top && y < row.top + row.height);
+    const candidateChannels = hoveredRow && hoveredRow.entry.kind === 'channel' ? [hoveredRow.entry.id] : this.channels;
+    let bestSample: bigint | null = null;
+    let bestDist = 9;
+    let bestY = hoveredRow ? hoveredRow.top + hoveredRow.height / 2 : this.axisHeight() + 14;
+    for (const channel of candidateChannels) {
+      const edges = capture.store.edges(channel, this.start, this.end);
+      for (let i = 0; i < edges.length; i++) {
+        const edge = edges[i]!;
+        const edgeX = this.xAtSample(edge);
+        const dist = Math.abs(edgeX - x);
+        if (dist <= bestDist) {
+          bestDist = dist;
+          bestSample = edge;
+          const row = layout.find((item) => item.entry.kind === 'channel' && item.entry.id === channel);
+          if (row) bestY = row.top + 13 + (this.digitalHeights[channel] ?? 22) / 2;
+        }
+      }
+    }
+    if (bestSample !== null) {
+      this.hoverSnap = { x: this.xAtSample(bestSample), y: bestY };
+      return bestSample;
+    }
+    return raw;
+  }
+  private setCursor(x: number, which: 'a' | 'b' = 'a', y = 0, bypassSnap = false): void {
     if (!this.capture) return;
-    const sample = minSample(this.capture.store.length - 1n, this.sampleAtX(x));
+    const sample = this.cursorSampleAt(x, y, bypassSnap);
     if (which === 'b') this.cursorB = sample;
     else this.cursorA = sample;
     this.onChange();
     this.schedule();
   }
   private axisHeight(): number {
-    return this.cursorA !== null && this.cursorB !== null ? 60 : 30;
+    return 30;
   }
   private waveformTop(): number {
     return this.axisHeight() + 8;
@@ -683,8 +1010,8 @@ export class WaveformRenderer {
     this.pointerStart = null;
     this.rowDrag = null;
     this.pointerId = null;
+    this.hoverSnap = null;
     if (measuring) {
-      this.cursorMode = false;
       this.onChange();
     }
     target.style.cursor = this.cursorMode ? 'crosshair' : 'grab';
@@ -695,7 +1022,9 @@ export class WaveformRenderer {
     for (const x of [4, 8]) for (const y of [-4, 0, 4]) ctx.fillRect(x, top + height / 2 + y, 1.5, 1.5);
   }
   private scrollWidth(): number {
-    return Math.max(300, this.cachedScrollWidth || Math.floor(this.canvas.parentElement?.clientWidth || 1000));
+    const live = Math.floor(this.canvas.parentElement?.clientWidth || 0);
+    if (live) this.cachedScrollWidth = live;
+    return Math.max(300, this.cachedScrollWidth || 1000);
   }
   private overviewWidth(): number {
     return Math.max(1, this.cachedOverviewWidth || Math.floor(this.overview.clientWidth || this.width));
@@ -845,11 +1174,38 @@ export class WaveformRenderer {
   private moveOverview(event: PointerEvent): void {
     if (!this.capture) return;
     const rect = this.overview.getBoundingClientRect(),
-      x = Math.max(0, Math.min(rect.width, event.clientX - rect.left));
+      offset = this.overviewDrag?.grabOffsetPx ?? 0,
+      x = Math.max(0, Math.min(rect.width, event.clientX - rect.left - offset));
     const center = scaleSamples(this.viewLength(this.capture), x / Math.max(1, rect.width)),
       span = this.end - this.start,
       start = center - span / 2n;
     this.setViewport(start, start + span);
+  }
+  private annotationAt(
+    x: number,
+    y: number,
+  ): {
+    protocol: ProtocolTrace;
+    rowName: string;
+    annotation: { ss: bigint; es: bigint; classIndex: number; texts: readonly string[] };
+  } | null {
+    if (!this.capture || x < this.gutter || x > this.width - 16) return null;
+    const row = this.rowLayout().find(
+      (item) => item.entry.kind === 'protocol' && y >= item.top + 28 && y < item.top + item.height,
+    );
+    if (!row || row.entry.kind !== 'protocol') return null;
+    const protocol = this.protocols.find((p) => p.id === row.entry.id);
+    if (!protocol) return null;
+    const visible = this.visibleRowsFor(protocol);
+    const index = Math.floor((y - row.top - 28) / 28);
+    if (index < 0 || index >= visible.length) return null;
+    const track = visible[index]!;
+    const classes = track.row.classes ?? [];
+    const sample = this.sampleAtX(x);
+    const annotation = protocol.annotations.query(sample, sample).find((a) => classes.includes(a.classIndex));
+    if (!annotation) return null;
+    const rowName = track.row.labelKey && hasMessage(track.row.labelKey) ? t(track.row.labelKey) : track.row.label;
+    return { protocol, rowName, annotation };
   }
   private selectAnnotation(x: number, y: number): void {
     const row = this.rowLayout().find(
@@ -909,6 +1265,9 @@ export class WaveformRenderer {
     if (this.viewRefresh) {
       this.viewRefreshDirty = true;
       return;
+    }
+    if (this.liveStreamActive && this.followTail && capture.acquisition?.mode === 'continuous') {
+      this.syncLiveTail(capture);
     }
     const store = capture.store as
       | (Capture['store'] & {
@@ -1027,7 +1386,7 @@ export class WaveformRenderer {
           this.viewReady = true;
           this.drawNow();
         }
-        if (!current || this.viewRefreshDirty) this.schedule();
+        if (!current || this.viewRefreshDirty) this.refreshView();
       });
     this.viewRefresh = task;
   }
@@ -1143,6 +1502,7 @@ export class WaveformRenderer {
     this.drawAxis(capture, dpr);
     this.drawOverview(capture, dpr);
     this.presentedViewport = [this.start, this.end];
+    this.presentedPlotWidth = plotWidth;
     this.refreshHover();
     this.presentFrame();
     const animating = [...this.rowMotions.values()].some((motion) => now - motion.started < this.motionDuration);
@@ -1168,14 +1528,86 @@ export class WaveformRenderer {
   private clearHover(): void {
     cancelAnimationFrame(this.hoverFrame);
     this.hoverFrame = 0;
+    cancelAnimationFrame(this.previewFrame);
+    this.previewFrame = 0;
     this.hoverX = null;
+    this.hoverY = null;
     this.hoverSample = null;
+    this.hoverSnap = null;
     this.hoverResult = null;
     this.presentedViewport = null;
+    this.presentedPlotWidth = 0;
+    this.hideTooltip();
   }
-  private moveHover(x: number | null): void {
+  private hideTooltip(): void {
+    if (!this.tooltipEl.hidden) this.tooltipEl.hidden = true;
+    this.lastTooltipKey = '';
+  }
+  private updateTooltip(): void {
+    const capture = this.capture;
+    if (
+      !capture ||
+      this.hoverX === null ||
+      this.hoverY === null ||
+      this.drag ||
+      this.rowDrag?.moved ||
+      this.draggingCursor
+    ) {
+      this.hideTooltip();
+      return;
+    }
+    const hit = this.annotationAt(this.hoverX, this.hoverY);
+    if (!hit) {
+      this.hideTooltip();
+      return;
+    }
+    const { protocol, rowName, annotation } = hit;
+    const key = `${protocol.id}:${annotation.ss}:${annotation.es}:${annotation.classIndex}`;
+    const rate = capture.store.samplerate;
+    const trigger = capture.triggerSample;
+    if (key !== this.lastTooltipKey) {
+      this.lastTooltipKey = key;
+      const definition = decoderDefinition(protocol.decoder);
+      const texts =
+        definition.ui.annotationTexts?.(annotation, {
+          sampleRate: rate,
+          decimals: protocol.decimalPlaces ?? 3,
+          text: (k, fallback) => (hasMessage(k) ? t(k) : fallback),
+        }) ?? annotation.texts;
+      const primaryText = texts[0] ?? '';
+      const startSec = Number(annotation.ss - trigger) / rate;
+      const durSec = Number(annotation.es - annotation.ss) / rate;
+      const detail =
+        annotation.ss === annotation.es
+          ? `@ ${timeLabel(startSec, this.timeResolution())}`
+          : `${timeLabel(startSec, this.timeResolution())} · Δ ${timeLabel(durSec)}`;
+      this.tooltipEl.replaceChildren();
+      const head = document.createElement('strong');
+      head.textContent = `${protocol.name} · ${rowName}`;
+      const body = document.createElement('div');
+      body.className = 'wave-tooltip-text';
+      body.textContent = primaryText;
+      const meta = document.createElement('small');
+      meta.textContent = detail;
+      this.tooltipEl.append(head, body, meta);
+    }
+    this.tooltipEl.hidden = false;
+    const scroll = this.canvas.parentElement!;
+    const tipWidth = this.tooltipEl.offsetWidth || 180;
+    const tipHeight = this.tooltipEl.offsetHeight || 56;
+    const maxX = Math.max(this.gutter, this.width - tipWidth - 20);
+    const tx = Math.min(maxX, Math.max(this.gutter, this.hoverX + 14));
+    const minY = scroll.scrollTop + this.axisHeight() + 6;
+    const ty = this.hoverY - tipHeight - 10 >= minY ? this.hoverY - tipHeight - 10 : Math.max(minY, this.hoverY + 14);
+    this.tooltipEl.style.transform = `translate3d(${Math.round(tx)}px, ${Math.round(ty)}px, 0)`;
+  }
+  private moveHover(x: number | null, y: number | null = this.hoverY): void {
     this.hoverX = x !== null && x >= this.gutter && x <= this.width - 16 ? x : null;
-    if (this.hoverX === null) this.hoverSample = null;
+    this.hoverY = this.hoverX !== null ? y : null;
+    if (this.hoverX === null) {
+      this.hoverSample = null;
+      this.hideTooltip();
+    }
     this.scheduleHover();
   }
   private scheduleHover(): void {
@@ -1184,7 +1616,11 @@ export class WaveformRenderer {
       this.hoverFrame = 0;
       if (!this.capture || !this.presentedViewport) return;
       this.refreshHover();
-      this.presentFrame();
+      this.updateTooltip();
+      if (this.viewReady) {
+        this.presentFrame();
+        this.drawAxis(this.capture, window.devicePixelRatio || 1);
+      }
     });
   }
   private refreshHover(): void {
@@ -1237,7 +1673,7 @@ export class WaveformRenderer {
   private drawHover(ctx: CanvasRenderingContext2D): void {
     const capture = this.capture;
     if (!capture || !this.presentedViewport || this.rowSnapshot) return;
-    if (this.hoverX === null && !this.analogChannels.length) return;
+    if (this.hoverX === null && !this.analogChannels.length && (this.cursorA === null || this.cursorB === null)) return;
     ctx.save();
     const dpr = window.devicePixelRatio || 1;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1250,6 +1686,15 @@ export class WaveformRenderer {
       ctx.lineTo(this.hoverX, this.canvas.height / dpr);
       ctx.stroke();
       ctx.setLineDash([]);
+      if (this.hoverSnap) {
+        ctx.fillStyle = this.palette['cursor'];
+        ctx.beginPath();
+        ctx.arc(this.hoverSnap.x, this.hoverSnap.y, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    if (this.cursorA !== null && this.cursorB !== null) {
+      this.drawDeltaPill(ctx, capture);
     }
     if (!this.analogChannels.length) {
       ctx.restore();
@@ -1704,42 +2149,60 @@ export class WaveformRenderer {
         ctx.fillText(text, left + 7, 13);
       }
     }
-    if (label && this.cursorA !== null && this.cursorB !== null) {
-      const delta = Number(absSample(this.cursorB - this.cursorA)) / rate;
-      const text =
-        t('wave.delta') +
-        ': ' +
-        timeLabel(delta) +
-        ' · ' +
-        t('wave.frequency') +
-        ': ' +
-        frequencyLabel(delta > 0 ? 1 / delta : Infinity);
-      const left = Math.max(
-        this.gutter,
-        Math.min(this.width - 16, this.xAtSample(minSample(this.cursorA, this.cursorB))),
-      );
-      const right = Math.max(
-        this.gutter,
-        Math.min(this.width - 16, this.xAtSample(maxSample(this.cursorA, this.cursorB))),
-      );
-      ctx.strokeStyle = this.palette['cursor'];
-      ctx.beginPath();
-      ctx.moveTo(left, 39);
-      ctx.lineTo(left, 49);
-      ctx.moveTo(left, 44);
-      ctx.lineTo(right, 44);
-      ctx.moveTo(right, 39);
-      ctx.lineTo(right, 49);
-      ctx.stroke();
-      ctx.font = '10px ui-monospace, Consolas, monospace';
-      const width = Math.min(this.width - this.gutter - 16, ctx.measureText(text).width + 12);
-      const center = Math.max(this.gutter + width / 2, Math.min(this.width - 16 - width / 2, (left + right) / 2));
-      ctx.fillStyle = this.palette['bg'];
-      ctx.fillRect(center - width / 2, 33, width, 22);
-      ctx.fillStyle = this.palette['cursor'];
-      ctx.textAlign = 'center';
-      ctx.fillText(text, center, 44, width - 8);
+    if (label && !this.axisCanvas && this.cursorA !== null && this.cursorB !== null) {
+      this.drawDeltaPill(ctx, this.capture);
     }
+    ctx.restore();
+  }
+  private drawDeltaPill(ctx: CanvasRenderingContext2D, capture: Capture): void {
+    if (this.cursorA === null || this.cursorB === null) return;
+    const rate = capture.store.samplerate;
+    const delta = Number(absSample(this.cursorB - this.cursorA)) / rate;
+    const text =
+      t('wave.delta') +
+      ': ' +
+      timeLabel(delta) +
+      ' · ' +
+      t('wave.frequency') +
+      ': ' +
+      frequencyLabel(delta > 0 ? 1 / delta : Infinity);
+    const left = Math.max(
+      this.gutter,
+      Math.min(this.width - 16, this.xAtSample(minSample(this.cursorA, this.cursorB))),
+    );
+    const right = Math.max(
+      this.gutter,
+      Math.min(this.width - 16, this.xAtSample(maxSample(this.cursorA, this.cursorB))),
+    );
+    const scrollTop = this.canvas.parentElement?.scrollTop ?? 0;
+    const pillTop = scrollTop + this.axisHeight() + 4;
+    const midY = pillTop + 10;
+    ctx.save();
+    ctx.strokeStyle = this.palette['cursor'];
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(left, midY - 4);
+    ctx.lineTo(left, midY + 4);
+    ctx.moveTo(left, midY);
+    ctx.lineTo(right, midY);
+    ctx.moveTo(right, midY - 4);
+    ctx.lineTo(right, midY + 4);
+    ctx.stroke();
+    ctx.font = '10px ui-monospace, Consolas, monospace';
+    ctx.textBaseline = 'middle';
+    const width = Math.min(this.width - this.gutter - 16, ctx.measureText(text).width + 14);
+    const center = Math.max(this.gutter + width / 2, Math.min(this.width - 16 - width / 2, (left + right) / 2));
+    ctx.fillStyle = this.palette['bg'];
+    ctx.globalAlpha = 0.92;
+    ctx.beginPath();
+    ctx.roundRect(center - width / 2, pillTop, width, 20, 4);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = this.palette['cursor'];
+    ctx.stroke();
+    ctx.fillStyle = this.palette['cursor'];
+    ctx.textAlign = 'center';
+    ctx.fillText(text, center, midY, width - 8);
     ctx.restore();
   }
   private drawProtocol(
@@ -2171,6 +2634,28 @@ export class WaveformRenderer {
     }
     this.drawTickLabels(ctx, labels);
     this.drawCursor(ctx, height, true);
+    if (this.hoverX !== null && this.hoverSample !== null && !this.rowDrag?.moved) {
+      const text = timeLabel(
+        Number(this.hoverSample - capture.triggerSample) / capture.store.samplerate,
+        this.timeResolution(),
+      );
+      ctx.save();
+      ctx.font = '10px ui-monospace, Consolas, monospace';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      const pillW = ctx.measureText(text).width + 12;
+      const left = Math.max(this.gutter, Math.min(this.width - 16 - pillW, this.hoverX - pillW / 2));
+      ctx.fillStyle = this.palette['label-bg'];
+      ctx.strokeStyle = this.palette['hover'];
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.roundRect(left, 4, pillW, 20, 4);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = this.palette['label'];
+      ctx.fillText(text, left + 6, 14);
+      ctx.restore();
+    }
   }
   private drawOverview(capture: Capture, dpr: number): void {
     const width = this.overviewWidth(),
@@ -2221,8 +2706,13 @@ export class WaveformRenderer {
     this.queryMaxMs = Math.max(this.queryMaxMs, elapsed);
   }
   dispose(): void {
+    this.setLiveCapture(false);
+    this.canvas.parentElement?.removeEventListener('scroll', this.onScroll);
     this.settingsLayer.remove();
+    this.tooltipEl.remove();
     this.settingsButtons.clear();
+    this.collapseButtons.clear();
+    this.trackHideButtons.clear();
     this.renderingEnabled = false;
     this.clearHover();
     window.removeEventListener('hakei:themechange', this.themeChanged);

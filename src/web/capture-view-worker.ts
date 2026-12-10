@@ -1,7 +1,10 @@
+import type { Capture, AcquisitionResult } from './capture.js';
+import type { WorkspaceSettings } from './workspace.js';
 import {
   SharedCaptureError,
   SharedChunkReader,
   SHARED_SUMMARY_GROUP_SAMPLES,
+  normalizePackedSamples,
   type LogicSampleBytes,
   type SharedChunkView,
 } from './shared-chunks.js';
@@ -17,7 +20,15 @@ const SUMMARY_FOLD_FACTORS = [32, 16, 32] as const;
 const MAX_SAFE_SAMPLE = BigInt(Number.MAX_SAFE_INTEGER);
 
 type ViewRequest =
-  | { type: 'start'; port: MessagePort; channelCount: number; bytesPerSample: LogicSampleBytes }
+  | {
+      type: 'start';
+      sessionId?: number;
+      port: MessagePort;
+      channelCount: number;
+      bytesPerSample: LogicSampleBytes;
+      sampleRate?: number;
+      labels?: readonly string[];
+    }
   | { type: 'query'; id: number; channel: number; startSample: bigint; endSample: bigint; bins: number }
   | {
       type: 'query-many';
@@ -28,6 +39,17 @@ type ViewRequest =
       bins: number;
     }
   | { type: 'edges'; id: number; channel: number; startSample: bigint; endSample: bigint }
+  | { type: 'pack'; id: number; startSample: bigint; endSample: bigint; channels: number }
+  | { type: 'reader'; port: MessagePort }
+  | {
+      type: 'export-sr';
+      id: number;
+      workspace?: WorkspaceSettings;
+      triggerSample: bigint;
+      acquisition?: AcquisitionResult;
+    }
+  | { type: 'cancel-export'; id: number }
+  | { type: 'reset' }
   | { type: 'finish' };
 type ViewChannelResult = {
   channel: number;
@@ -37,10 +59,24 @@ type ViewChannelResult = {
   packed: Uint8Array;
   points?: Uint8Array;
 };
+type ViewMetrics = {
+  readerWaitMs: number;
+  summaryMs: number;
+  processCalls: number;
+  queryMs: number;
+  queryCalls: number;
+  edgeMs: number;
+  edgeCalls: number;
+  packMs: number;
+  packCalls: number;
+  samples: bigint;
+  groups: number;
+};
 type ViewResponse =
-  | { type: 'progress'; length: bigint; summaryBytes: number }
+  | { type: 'progress'; sessionId?: number; length: bigint; summaryBytes: number }
   | {
       type: 'query-result';
+      sessionId?: number;
       id: number;
       channel: number;
       startSample: bigint;
@@ -55,6 +91,7 @@ type ViewResponse =
     }
   | {
       type: 'query-many-result';
+      sessionId?: number;
       id: number;
       startSample: bigint;
       endSample: bigint;
@@ -62,9 +99,28 @@ type ViewResponse =
       bins: number;
       results: readonly ViewChannelResult[];
     }
-  | { type: 'edges-result'; id: number; channel: number; startSample: bigint; endSample: bigint; edges: bigint[] }
-  | { type: 'done'; state: 'complete' | 'stopped' | 'error'; length: bigint; error?: string; summaryBytes: number }
-  | { type: 'error'; message: string };
+  | {
+      type: 'edges-result';
+      sessionId?: number;
+      id: number;
+      channel: number;
+      startSample: bigint;
+      endSample: bigint;
+      edges: bigint[];
+    }
+  | { type: 'pack-result'; sessionId?: number; id: number; data: Uint8Array }
+  | { type: 'export-sr-result'; sessionId?: number; id: number; blob: Blob }
+  | { type: 'export-sr-progress'; sessionId?: number; id: number; fraction: number }
+  | {
+      type: 'done';
+      sessionId?: number;
+      state: 'complete' | 'stopped' | 'error';
+      length: bigint;
+      error?: string;
+      summaryBytes: number;
+      metrics: ViewMetrics;
+    }
+  | { type: 'error'; sessionId?: number; id?: number; message: string };
 
 type SummaryPage = { buffer: ArrayBuffer; view: Uint32Array };
 type SummaryLevel = { groupSamples: number; foldFactor: number; pages: Map<number, SummaryPage>; count: number };
@@ -72,9 +128,12 @@ type SummaryFold = { count: number; ones: number; zeros: number };
 type MaskAcc = { ones: number; zeros: number };
 type ChunkCursor = { view: SharedChunkView | null; start: number; end: number };
 type ViewSession = {
+  sessionId?: number;
   reader: SharedChunkReader;
   channelCount: number;
   bytesPerSample: LogicSampleBytes;
+  sampleRate: number;
+  labels: string[];
   length: bigint;
   groupCount: number;
   ones: number;
@@ -87,9 +146,21 @@ type ViewSession = {
   consumeDone: Promise<void>;
   state: 'open' | 'complete' | 'stopped' | 'error';
   error?: string;
+  closed: boolean;
+  readerWaitMs: number;
+  summaryMs: number;
+  processCalls: number;
+  queryMs: number;
+  queryCalls: number;
+  edgeMs: number;
+  edgeCalls: number;
+  packMs: number;
+  packCalls: number;
 };
 let session: ViewSession | null = null;
 let finishing: Promise<void> | null = null;
+const exportControllers = new Map<number, AbortController>();
+const readerPorts = new Set<MessagePort>();
 const taskYieldChannel = new MessageChannel();
 let taskYieldResolve: (() => void) | null = null;
 taskYieldChannel.port1.onmessage = () => {
@@ -154,11 +225,17 @@ function createLevels(): SummaryLevel[] {
   return levels;
 }
 function report(s: ViewSession, force = false): void {
+  if (s.closed || session !== s) return;
   const now = performance.now();
-  if (force || (s.length > 0n && s.reportedLength === 0n) || now - s.lastProgressAt >= 100) {
+  if (force || (s.length > 0n && s.reportedLength === 0n) || now - s.lastProgressAt >= 33) {
     s.lastProgressAt = now;
     s.reportedLength = s.length;
-    scope.postMessage({ type: 'progress', length: s.length, summaryBytes: s.summaryBytes });
+    scope.postMessage({
+      type: 'progress',
+      ...(s.sessionId !== undefined ? { sessionId: s.sessionId } : {}),
+      length: s.length,
+      summaryBytes: s.summaryBytes,
+    });
   }
 }
 function completeSummaryGroup(s: ViewSession): void {
@@ -775,6 +852,7 @@ function answerQueryNumbers(
   scope.postMessage(
     {
       type: 'query-result',
+      ...(s.sessionId !== undefined ? { sessionId: s.sessionId } : {}),
       id: request.id,
       channel: request.channel,
       startSample: begin,
@@ -858,6 +936,7 @@ function answerQueryManyNumbers(
   scope.postMessage(
     {
       type: 'query-many-result',
+      ...(s.sessionId !== undefined ? { sessionId: s.sessionId } : {}),
       id: request.id,
       startSample: begin,
       endSample: BigInt(end),
@@ -918,6 +997,7 @@ function answerQuery(s: ViewSession, request: Extract<ViewRequest, { type: 'quer
   scope.postMessage(
     {
       type: 'query-result',
+      ...(s.sessionId !== undefined ? { sessionId: s.sessionId } : {}),
       id: request.id,
       channel: request.channel,
       startSample: start,
@@ -1019,6 +1099,7 @@ function answerEdges(s: ViewSession, request: Extract<ViewRequest, { type: 'edge
   }
   scope.postMessage({
     type: 'edges-result',
+    ...(s.sessionId !== undefined ? { sessionId: s.sessionId } : {}),
     id: request.id,
     channel: request.channel,
     startSample: start,
@@ -1027,23 +1108,139 @@ function answerEdges(s: ViewSession, request: Extract<ViewRequest, { type: 'edge
   });
 }
 
-async function consume(s: ViewSession): Promise<void> {
-  let lastYield = performance.now();
+function answerPack(s: ViewSession, request: Extract<ViewRequest, { type: 'pack' }>): void {
+  const started = performance.now();
+  s.packCalls++;
+  if (!Number.isInteger(request.channels) || request.channels < 1 || request.channels > s.channelCount)
+    throw new RangeError('channel count out of range');
+  const raw = s.reader.readRange(request.startSample, request.endSample);
+  if (!raw) throw new Error('Requested capture range is not committed');
+  const data = normalizePackedSamples(raw, s.bytesPerSample, request.channels);
+  scope.postMessage(
+    { type: 'pack-result', ...(s.sessionId !== undefined ? { sessionId: s.sessionId } : {}), id: request.id, data },
+    [data.buffer],
+  );
+  s.packMs += performance.now() - started;
+}
+
+function connectPackedReader(s: ViewSession, port: MessagePort): void {
+  readerPorts.add(port);
+  port.addEventListener(
+    'message',
+    ({
+      data,
+    }: MessageEvent<{ type: 'read'; id: number; startSample: bigint; endSample: bigint; channels: number }>) => {
+      try {
+        if (s.closed || data?.type !== 'read' || !Number.isSafeInteger(data.id)) return;
+        if (!Number.isInteger(data.channels) || data.channels < 1 || data.channels > s.channelCount)
+          throw new RangeError('channel count out of range');
+        const raw = s.reader.readRange(data.startSample, data.endSample);
+        if (!raw) throw new Error('Requested capture range is not committed');
+        const packed = normalizePackedSamples(raw, s.bytesPerSample, data.channels);
+        port.postMessage({ type: 'read-result', id: data.id, data: packed }, [packed.buffer]);
+      } catch (error) {
+        port.postMessage({
+          type: 'read-error',
+          id: data?.id,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+  );
+  port.start();
+}
+
+async function exportSR(s: ViewSession, request: Extract<ViewRequest, { type: 'export-sr' }>): Promise<void> {
+  const controller = new AbortController();
+  exportControllers.set(request.id, controller);
+  const length = s.length;
+  const store = {
+    channelCount: s.channelCount,
+    samplerate: s.sampleRate,
+    length,
+    gaps: () => [],
+    readPackedRange: async (startSample: bigint, endSample: bigint, channels = s.channelCount): Promise<Uint8Array> => {
+      const raw = s.reader.readRange(startSample, endSample);
+      if (!raw) throw new Error('Requested capture range is not committed');
+      return normalizePackedSamples(raw, s.bytesPerSample, channels);
+    },
+  };
+  const capture = {
+    name: 'capture.sr',
+    store: store as unknown as Capture['store'],
+    labels: [...s.labels],
+    triggerSample: request.triggerSample,
+    loadedMs: 0,
+    logicChannelCount: s.channelCount,
+    analogChannels: [],
+    ...(request.acquisition ? { acquisition: request.acquisition } : {}),
+  } as Capture;
   try {
-    while (true) {
+    const { serializeSR } = await import('./sr.js');
+    controller.signal.throwIfAborted();
+    const blob = await serializeSR(
+      capture,
+      request.workspace,
+      (fraction) => {
+        if (!controller.signal.aborted && !s.closed)
+          scope.postMessage({
+            type: 'export-sr-progress',
+            ...(s.sessionId !== undefined ? { sessionId: s.sessionId } : {}),
+            id: request.id,
+            fraction,
+          });
+      },
+      controller.signal,
+    );
+    if (!controller.signal.aborted && !s.closed)
+      scope.postMessage({
+        type: 'export-sr-result',
+        ...(s.sessionId !== undefined ? { sessionId: s.sessionId } : {}),
+        id: request.id,
+        blob,
+      });
+  } finally {
+    exportControllers.delete(request.id);
+  }
+}
+
+function resetSession(): void {
+  for (const controller of exportControllers.values()) controller.abort();
+  exportControllers.clear();
+  for (const port of readerPorts) port.close();
+  readerPorts.clear();
+  if (session) {
+    session.closed = true;
+    session.reader.close();
+    session = null;
+  }
+  finishing = null;
+}
+
+async function consume(s: ViewSession): Promise<void> {
+  const started = performance.now();
+  let lastYield = started;
+  try {
+    while (!s.closed) {
       const part = await s.reader.next(1_048_576);
+      if (s.closed) return;
       if (!part) {
         s.state = 'complete';
         break;
       }
+      const procStarted = performance.now();
       processPart(s, part.data);
+      s.summaryMs += performance.now() - procStarted;
+      s.processCalls++;
       const now = performance.now();
       if (now - lastYield >= 4) {
         await yieldWorkerTask();
+        if (s.closed) return;
         lastYield = performance.now();
       }
     }
   } catch (error) {
+    if (s.closed) return;
     if (error instanceof SharedCaptureError) {
       s.state = error.captureState;
       s.error = error.message;
@@ -1052,20 +1249,41 @@ async function consume(s: ViewSession): Promise<void> {
       s.error = error instanceof Error ? error.message : String(error);
     }
   } finally {
-    report(s, true);
-    scope.postMessage({
-      type: 'done',
-      state: s.state === 'open' ? 'error' : s.state,
-      length: s.length,
-      ...(s.error ? { error: s.error } : {}),
-      summaryBytes: s.summaryBytes,
-    });
+    if (!s.closed && session === s) {
+      s.readerWaitMs = performance.now() - started;
+      report(s, true);
+      scope.postMessage({
+        type: 'done',
+        ...(s.sessionId !== undefined ? { sessionId: s.sessionId } : {}),
+        state: s.state === 'open' ? 'error' : s.state,
+        length: s.length,
+        ...(s.error ? { error: s.error } : {}),
+        summaryBytes: s.summaryBytes,
+        metrics: {
+          readerWaitMs: s.readerWaitMs,
+          summaryMs: s.summaryMs,
+          processCalls: s.processCalls,
+          queryMs: s.queryMs,
+          queryCalls: s.queryCalls,
+          edgeMs: s.edgeMs,
+          edgeCalls: s.edgeCalls,
+          packMs: s.packMs,
+          packCalls: s.packCalls,
+          samples: s.length,
+          groups: s.levels[0]?.count ?? 0,
+        },
+      });
+    }
   }
 }
 
 async function handle(request: ViewRequest): Promise<void> {
+  if (request.type === 'reset') {
+    resetSession();
+    return;
+  }
   if (request.type === 'start') {
-    if (session) throw new Error('Viewport Worker already started');
+    resetSession();
     if (
       !Number.isInteger(request.channelCount) ||
       request.channelCount < 1 ||
@@ -1073,12 +1291,19 @@ async function handle(request: ViewRequest): Promise<void> {
       ![1, 2, 3, 4].includes(request.bytesPerSample)
     )
       throw new Error('Invalid viewport configuration');
+    const sampleRate = request.sampleRate ?? 1;
+    const labels = request.labels
+      ? [...request.labels]
+      : Array.from({ length: request.channelCount }, (_, index) => 'D' + index);
     const reader = new SharedChunkReader(request.port, request.bytesPerSample);
     const levels = createLevels();
     const created: ViewSession = {
+      sessionId: request.sessionId,
       reader,
       channelCount: request.channelCount,
       bytesPerSample: request.bytesPerSample,
+      sampleRate,
+      labels,
       length: 0n,
       groupCount: 0,
       ones: 0,
@@ -1090,29 +1315,70 @@ async function handle(request: ViewRequest): Promise<void> {
       reportedLength: 0n,
       consumeDone: Promise.resolve(),
       state: 'open',
+      closed: false,
+      readerWaitMs: 0,
+      summaryMs: 0,
+      processCalls: 0,
+      queryMs: 0,
+      queryCalls: 0,
+      edgeMs: 0,
+      edgeCalls: 0,
+      packMs: 0,
+      packCalls: 0,
     };
     session = created;
     created.consumeDone = consume(created);
     return;
   }
+  if (request.type === 'cancel-export') {
+    exportControllers.get(request.id)?.abort();
+    return;
+  }
   if (!session) throw new Error('Viewport Worker is not started');
+  if (request.type === 'reader') {
+    connectPackedReader(session, request.port);
+    return;
+  }
+  if (request.type === 'pack') {
+    answerPack(session, request);
+    return;
+  }
+  if (request.type === 'export-sr') {
+    await exportSR(session, request);
+    return;
+  }
   if (request.type === 'query') {
+    const started = performance.now();
+    session.queryCalls++;
     answerQuery(session, request);
+    session.queryMs += performance.now() - started;
     return;
   }
   if (request.type === 'query-many') {
+    const started = performance.now();
+    session.queryCalls++;
     answerQueryMany(session, request);
+    session.queryMs += performance.now() - started;
     return;
   }
   if (request.type === 'edges') {
+    const started = performance.now();
+    session.edgeCalls++;
     answerEdges(session, request);
+    session.edgeMs += performance.now() - started;
     return;
   }
   if (!finishing) finishing = session.consumeDone;
   await finishing;
 }
 scope.onmessage = (event) => {
+  const sid = session?.sessionId;
   void handle(event.data).catch((error) =>
-    scope.postMessage({ type: 'error', message: error instanceof Error ? error.message : String(error) }),
+    scope.postMessage({
+      type: 'error',
+      ...(sid !== undefined ? { sessionId: sid } : {}),
+      ...(typeof (event.data as { id?: number }).id === 'number' ? { id: (event.data as { id: number }).id } : {}),
+      message: error instanceof Error ? error.message : String(error),
+    }),
   );
 };

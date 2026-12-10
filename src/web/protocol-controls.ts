@@ -525,6 +525,9 @@ export function openProtocolSettings(options: OpenProtocolSettingsOptions): void
     }
     applyIdentity();
   });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) dialog.close();
+  });
   dialog.addEventListener('close', () => dialog.remove());
   dialog.append(form);
   document.body.append(dialog);

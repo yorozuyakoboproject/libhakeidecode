@@ -177,6 +177,9 @@ export function openAnalogSettings(
   form.addEventListener('submit', (event) => {
     if (!apply()) event.preventDefault();
   });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) dialog.close();
+  });
   dialog.addEventListener('close', () => dialog.remove());
   sync();
   dialog.append(form);
@@ -250,6 +253,9 @@ export function openDigitalSettings(
   form.append(done);
   form.addEventListener('submit', (event) => {
     if (!apply()) event.preventDefault();
+  });
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) dialog.close();
   });
   dialog.addEventListener('close', () => dialog.remove());
   dialog.append(form);

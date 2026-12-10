@@ -20,6 +20,8 @@ export function decoderSearchText(definition: DecoderDefinition): string {
 interface OptionEntry {
   value: string;
   label: string;
+  lowerVal: string;
+  lowerLabel: string;
   search: string;
   disabled: boolean;
   score: number;
@@ -35,6 +37,7 @@ export class SearchSelect {
   private readonly emptyEl: HTMLDivElement;
   private open = false;
   private activeIndex = 0;
+  private cachedEntries: OptionEntry[] = [];
   private filtered: OptionEntry[] = [];
   private readonly onDocPointerDown: (event: PointerEvent) => void;
   private readonly onViewportChange: () => void;
@@ -133,6 +136,16 @@ export class SearchSelect {
   }
 
   refresh(): void {
+    const entries: OptionEntry[] = [];
+    for (const option of this.select.options) {
+      const label = option.textContent ?? '';
+      const value = option.value;
+      const lowerVal = value.toLowerCase();
+      const lowerLabel = label.toLowerCase();
+      const search = `${lowerLabel} ${lowerVal} ${(option.dataset.search ?? '').toLowerCase()}`;
+      entries.push({ value, label, lowerVal, lowerLabel, search, disabled: option.disabled, score: 0 });
+    }
+    this.cachedEntries = entries;
     const selected = this.select.selectedOptions[0] ?? this.select.options[0];
     this.labelEl.textContent = selected?.textContent ?? '';
     this.trigger.title = selected?.textContent ?? '';
@@ -193,24 +206,26 @@ export class SearchSelect {
 
   private collectEntries(): OptionEntry[] {
     const query = this.input.value.trim().toLowerCase();
-    const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+    if (!query) return this.cachedEntries;
+    const tokens = query.split(/\s+/).filter(Boolean);
     const items: OptionEntry[] = [];
-    for (const option of this.select.options) {
-      const label = option.textContent ?? '';
-      const value = option.value;
-      const search = `${label} ${value} ${option.dataset.search ?? ''}`.toLowerCase();
-      if (tokens.length && !tokens.every((token) => search.includes(token))) continue;
-      let score = 0;
-      if (query) {
-        const lowerVal = value.toLowerCase();
-        const lowerLabel = label.toLowerCase();
-        if (lowerVal === query || lowerLabel === query) score = 3;
-        else if (lowerVal.startsWith(query) || lowerLabel.startsWith(query)) score = 2;
-        else if (lowerVal.includes(query) || lowerLabel.includes(query)) score = 1;
+    for (let i = 0; i < this.cachedEntries.length; i++) {
+      const entry = this.cachedEntries[i]!;
+      let matched = true;
+      for (let tIdx = 0; tIdx < tokens.length; tIdx++) {
+        if (!entry.search.includes(tokens[tIdx]!)) {
+          matched = false;
+          break;
+        }
       }
-      items.push({ value, label, search, disabled: option.disabled, score });
+      if (!matched) continue;
+      let score = 0;
+      if (entry.lowerVal === query || entry.lowerLabel === query) score = 3;
+      else if (entry.lowerVal.startsWith(query) || entry.lowerLabel.startsWith(query)) score = 2;
+      else if (entry.lowerVal.includes(query) || entry.lowerLabel.includes(query)) score = 1;
+      items.push({ ...entry, score });
     }
-    if (query) items.sort((a, b) => b.score - a.score);
+    items.sort((a, b) => b.score - a.score);
     return items;
   }
 

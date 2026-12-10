@@ -1078,13 +1078,47 @@ async function finishGraph(s: Session, request: DecodeFinishRequest): Promise<vo
   maybePostProgress(s);
   post(s, { type: 'graph-done', results });
 }
+function resetSession(): void {
+  const s = session;
+  session = null;
+  if (!s) return;
+  s.finishRequested = true;
+  s.wakeReader?.();
+  s.wakeReader = null;
+  s.sharedReader?.close();
+  s.sharedReader = null;
+  if (s.packedPort) {
+    s.packedPort.close();
+    s.packedPort = null;
+  }
+  if (s.workerPort) {
+    s.workerPort.close();
+    s.workerPort = null;
+  }
+  const error = new Error('Decode session reset');
+  for (const pending of s.packedPending.values()) pending.reject(error);
+  s.packedPending.clear();
+  for (const pending of s.workerPending.values()) pending.reject(error);
+  s.workerPending.clear();
+}
+
 async function handle(request: DecodeStreamRequest): Promise<void> {
+  if (request.type === 'decode-warmup') {
+    await Promise.all(request.decoders.map((decoder) => ensureWorkerDecoder(decoder).catch(() => {})));
+    return;
+  }
+  if (request.type === 'decode-reset') {
+    resetSession();
+    return;
+  }
   if (request.type === 'decode-start') {
+    resetSession();
     await ensureWorkerDecoder(request.decoder);
     start(request);
     return;
   }
   if (request.type === 'decode-graph-start') {
+    resetSession();
     await Promise.all(request.nodes.map((node) => ensureWorkerDecoder(node.decoder)));
     startGraph(request);
     return;

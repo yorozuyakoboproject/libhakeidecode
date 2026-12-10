@@ -4,17 +4,27 @@ import type { AcquisitionResult, SharedCaptureConsumerSource } from './capture.j
 import type { SharedCaptureState } from './shared-chunks.js';
 import type { WorkspaceSettings } from './workspace.js';
 import type { WorkerCaptureStore } from './worker-store.js';
+import { acquireCaptureViewWorker, releaseCaptureViewWorker } from './worker-pool.js';
 
-type Request =
+type ViewRequest =
   | {
       type: 'start';
+      sessionId?: number;
       port: MessagePort;
       channelCount: number;
-      sampleRate: number;
       bytesPerSample: 1 | 2 | 3 | 4;
+      sampleRate?: number;
       labels?: readonly string[];
     }
   | { type: 'query'; id: number; channel: number; startSample: bigint; endSample: bigint; bins: number }
+  | {
+      type: 'query-many';
+      id: number;
+      channels: readonly number[];
+      startSample: bigint;
+      endSample: bigint;
+      bins: number;
+    }
   | { type: 'edges'; id: number; channel: number; startSample: bigint; endSample: bigint }
   | { type: 'pack'; id: number; startSample: bigint; endSample: bigint; channels: number }
   | { type: 'reader'; port: MessagePort }
@@ -27,58 +37,7 @@ type Request =
     }
   | { type: 'cancel-export'; id: number }
   | { type: 'finish' };
-type Response =
-  | { type: 'progress'; length: bigint; groups: number; summaryBytes: number }
-  | {
-      type: 'query-result';
-      id: number;
-      channel: number;
-      startSample: bigint;
-      endSample: bigint;
-      bins: number;
-      low: Uint8Array;
-      high: Uint8Array;
-      edge: Uint8Array;
-      packed: Uint8Array;
-    }
-  | { type: 'edges-result'; id: number; channel: number; startSample: bigint; endSample: bigint; edges: bigint[] }
-  | { type: 'pack-result'; id: number; data: Uint8Array }
-  | { type: 'export-sr-result'; id: number; blob: Blob }
-  | { type: 'export-sr-progress'; id: number; fraction: number }
-  | {
-      type: 'done';
-      state: SharedCaptureState;
-      length: bigint;
-      error?: string;
-      summaryBytes: number;
-      metrics: {
-        readerWaitMs: number;
-        summaryMs: number;
-        processCalls: number;
-        queryMs: number;
-        queryCalls: number;
-        edgeMs: number;
-        edgeCalls: number;
-        packMs: number;
-        packCalls: number;
-        samples: bigint;
-        groups: number;
-      };
-    }
-  | { type: 'error'; id?: number; message: string };
-type ViewRequest =
-  | { type: 'start'; port: MessagePort; channelCount: number; bytesPerSample: 1 | 2 | 3 | 4 }
-  | { type: 'query'; id: number; channel: number; startSample: bigint; endSample: bigint; bins: number }
-  | {
-      type: 'query-many';
-      id: number;
-      channels: readonly number[];
-      startSample: bigint;
-      endSample: bigint;
-      bins: number;
-    }
-  | { type: 'edges'; id: number; channel: number; startSample: bigint; endSample: bigint }
-  | { type: 'finish' };
+
 type ViewChannelResult = {
   channel: number;
   low: Uint8Array;
@@ -87,10 +46,34 @@ type ViewChannelResult = {
   packed: Uint8Array;
   points?: Uint8Array;
 };
+
+type DoneResponse = {
+  type: 'done';
+  sessionId?: number;
+  state: SharedCaptureState;
+  length: bigint;
+  error?: string;
+  summaryBytes: number;
+  metrics: {
+    readerWaitMs: number;
+    summaryMs: number;
+    processCalls: number;
+    queryMs: number;
+    queryCalls: number;
+    edgeMs: number;
+    edgeCalls: number;
+    packMs: number;
+    packCalls: number;
+    samples: bigint;
+    groups: number;
+  };
+};
+
 type ViewResponse =
-  | { type: 'progress'; length: bigint; summaryBytes: number }
+  | { type: 'progress'; sessionId?: number; length: bigint; summaryBytes: number }
   | {
       type: 'query-result';
+      sessionId?: number;
       id: number;
       channel: number;
       startSample: bigint;
@@ -105,6 +88,7 @@ type ViewResponse =
     }
   | {
       type: 'query-many-result';
+      sessionId?: number;
       id: number;
       startSample: bigint;
       endSample: bigint;
@@ -112,41 +96,48 @@ type ViewResponse =
       bins: number;
       results: readonly ViewChannelResult[];
     }
-  | { type: 'edges-result'; id: number; channel: number; startSample: bigint; endSample: bigint; edges: bigint[] }
-  | { type: 'done'; state: 'complete' | 'stopped' | 'error'; length: bigint; error?: string; summaryBytes: number }
-  | { type: 'error'; message: string };
+  | {
+      type: 'edges-result';
+      sessionId?: number;
+      id: number;
+      channel: number;
+      startSample: bigint;
+      endSample: bigint;
+      edges: bigint[];
+    }
+  | { type: 'pack-result'; sessionId?: number; id: number; data: Uint8Array }
+  | { type: 'export-sr-result'; sessionId?: number; id: number; blob: Blob }
+  | { type: 'export-sr-progress'; sessionId?: number; id: number; fraction: number }
+  | DoneResponse
+  | { type: 'error'; sessionId?: number; id?: number; message: string };
+
 type RemoteView = { view: ColumnView; edges: bigint[] | null; availableEnd: bigint };
-type Pending = { resolve(value: Response): void; reject(error: Error): void; progress?(fraction: number): void };
-type PendingView = { resolve(value: ViewResponse): void; reject(error: Error): void };
+type Pending = { resolve(value: ViewResponse): void; reject(error: Error): void; progress?(fraction: number): void };
 const keyFor = (channel: number, start: bigint, end: bigint, bins: number): string =>
   `${channel}:${start}:${end}:${bins}`;
 const MAX_SAFE_SAMPLE = BigInt(Number.MAX_SAFE_INTEGER);
+let nextViewSessionId = 0;
 
 export class SharedWorkerSampleStore implements SampleStore {
   readonly channelCount: number;
   readonly samplerate: number;
+  private readonly sessionId: number;
   private nextId = 0;
   private latestLength = 0n;
   private latestSummaryBytes = 0;
-  private latestViewSummaryBytes = 0;
   private sequence = 0;
   private views = new Map<string, RemoteView>();
   private pendingViews = new Map<string, Promise<void>>();
   private pending = new Map<number, Pending>();
-  private viewPending = new Map<number, PendingView>();
-  private readonly worker: Worker;
   private readonly viewWorker: Worker;
-  private doneResolve!: (value: Extract<Response, { type: 'done' }>) => void;
+  private workerHealthy = true;
+  private doneResolve!: (value: DoneResponse) => void;
   private doneReject!: (error: Error) => void;
-  readonly done: Promise<Extract<Response, { type: 'done' }>>;
-  private viewDoneResolve!: (value: Extract<ViewResponse, { type: 'done' }>) => void;
-  private viewDoneReject!: (error: Error) => void;
-  readonly viewDone: Promise<Extract<ViewResponse, { type: 'done' }>>;
+  readonly done: Promise<DoneResponse>;
+  readonly viewDone: Promise<DoneResponse>;
   onProgress: (() => void) | null = null;
-  private terminal: Extract<Response, { type: 'done' }> | null = null;
-  private viewTerminal: Extract<ViewResponse, { type: 'done' }> | null = null;
+  private terminal: DoneResponse | null = null;
   private failure: Error | null = null;
-  private viewFailure: Error | null = null;
   private disposed = false;
   readonly readAnalogProbe?: (sample: bigint) => Promise<readonly (number | null)[]>;
 
@@ -163,19 +154,16 @@ export class SharedWorkerSampleStore implements SampleStore {
     this.channelCount = channelCount;
     this.samplerate = samplerate;
     if (labels.length !== channelCount) throw new Error('Invalid shared channel labels');
-    this.worker = new Worker(new URL('./capture-store-worker.js', import.meta.url), { type: 'module' });
-    this.viewWorker = new Worker(new URL('./capture-view-worker.js', import.meta.url), { type: 'module' });
+    this.sessionId = ++nextViewSessionId;
+    this.viewWorker = acquireCaptureViewWorker();
     this.done = new Promise((resolve, reject) => {
       this.doneResolve = resolve;
       this.doneReject = reject;
     });
-    this.viewDone = new Promise((resolve, reject) => {
-      this.viewDoneResolve = resolve;
-      this.viewDoneReject = reject;
-    });
+    this.viewDone = this.done;
     void this.done.catch(() => {});
-    void this.viewDone.catch(() => {});
-    this.worker.onmessage = ({ data }: MessageEvent<Response>) => {
+    this.viewWorker.onmessage = ({ data }: MessageEvent<ViewResponse>) => {
+      if (data.sessionId !== undefined && data.sessionId !== this.sessionId) return;
       if (data.type === 'progress') {
         this.latestLength = data.length > this.latestLength ? data.length : this.latestLength;
         this.latestSummaryBytes = data.summaryBytes;
@@ -200,7 +188,7 @@ export class SharedWorkerSampleStore implements SampleStore {
           pending.reject(new Error(data.message));
           return;
         }
-        this.failStorage(new Error(data.message));
+        this.fail(new Error(data.message));
         return;
       }
       const pending = this.pending.get(data.id);
@@ -212,69 +200,28 @@ export class SharedWorkerSampleStore implements SampleStore {
       this.pending.delete(data.id);
       pending.resolve(data);
     };
-    this.viewWorker.onmessage = ({ data }: MessageEvent<ViewResponse>) => {
-      if (data.type === 'progress') {
-        this.latestLength = data.length > this.latestLength ? data.length : this.latestLength;
-        this.latestViewSummaryBytes = data.summaryBytes;
-        this.sequence++;
-        this.onProgress?.();
-        return;
-      }
-      if (data.type === 'done') {
-        this.viewTerminal = data;
-        this.latestLength = data.length > this.latestLength ? data.length : this.latestLength;
-        this.latestViewSummaryBytes = data.summaryBytes;
-        this.sequence++;
-        this.viewDoneResolve(data);
-        this.onProgress?.();
-        return;
-      }
-      if (data.type === 'error') {
-        this.failView(new Error(data.message));
-        return;
-      }
-      const pending = this.viewPending.get(data.id);
-      if (!pending) return;
-      this.viewPending.delete(data.id);
-      pending.resolve(data);
-    };
-    this.worker.onerror = (event) => {
-      event.preventDefault();
-      this.failStorage(new Error(event.message || 'Capture storage Worker failed'));
-    };
     this.viewWorker.onerror = (event) => {
       event.preventDefault();
-      this.failView(new Error(event.message || 'Capture viewport Worker failed'));
+      this.fail(new Error(event.message || 'Capture viewport Worker failed'));
     };
-    const storageChannel = new MessageChannel();
-    const viewChannel = new MessageChannel();
+    const channel = new MessageChannel();
     try {
-      this.worker.postMessage(
-        {
-          type: 'start',
-          port: storageChannel.port1,
-          channelCount,
-          sampleRate: samplerate,
-          bytesPerSample: this.bytesPerSample,
-          labels: [...labels],
-        } satisfies Request,
-        [storageChannel.port1],
-      );
       this.viewWorker.postMessage(
         {
           type: 'start',
-          port: viewChannel.port1,
+          sessionId: this.sessionId,
+          port: channel.port1,
           channelCount,
           bytesPerSample: this.bytesPerSample,
+          sampleRate: samplerate,
+          labels: [...labels],
         } satisfies ViewRequest,
-        [viewChannel.port1],
+        [channel.port1],
       );
-      source.connectConsumer(storageChannel.port2);
-      source.connectConsumer(viewChannel.port2);
+      source.connectConsumer(channel.port2);
     } catch (error) {
-      storageChannel.port2.close();
-      viewChannel.port2.close();
-      this.worker.terminate();
+      channel.port2.close();
+      this.workerHealthy = false;
       this.viewWorker.terminate();
       throw error instanceof Error ? error : new Error(String(error));
     }
@@ -293,7 +240,7 @@ export class SharedWorkerSampleStore implements SampleStore {
     return this.terminal?.state ?? 'open';
   }
   get errorMessage(): string | undefined {
-    return this.terminal?.error ?? this.failure?.message ?? this.viewTerminal?.error ?? this.viewFailure?.message;
+    return this.terminal?.error ?? this.failure?.message;
   }
   get revision(): number {
     return this.sequence;
@@ -338,7 +285,7 @@ export class SharedWorkerSampleStore implements SampleStore {
     const task = (async (): Promise<void> => {
       const loaded = new Map<number, { view: ColumnView; availableEnd: bigint }>();
       if (missing.length > 1 && end <= MAX_SAFE_SAMPLE && this.latestLength <= MAX_SAFE_SAMPLE) {
-        const response = await this.requestView({
+        const response = await this.request({
           type: 'query-many',
           id: this.nextId++,
           channels: missing,
@@ -365,7 +312,7 @@ export class SharedWorkerSampleStore implements SampleStore {
       } else {
         await Promise.all(
           missing.map(async (channel) => {
-            const response = await this.requestView({
+            const response = await this.request({
               type: 'query',
               id: this.nextId++,
               channel,
@@ -396,7 +343,7 @@ export class SharedWorkerSampleStore implements SampleStore {
           const key = keyFor(view.channel, start, end, bins);
           let edges: bigint[] | null = null;
           if (includeEdges && edges === null) {
-            const edgeResponse = await this.requestView({
+            const edgeResponse = await this.request({
               type: 'edges',
               id: this.nextId++,
               channel: view.channel,
@@ -452,8 +399,13 @@ export class SharedWorkerSampleStore implements SampleStore {
     throw new Error('Use the shared decoder or request a prepared viewport');
   }
   memory(): MemoryReport {
-    const pyramidBytes = this.latestSummaryBytes + this.latestViewSummaryBytes;
-    return { baseBytes: 0, pyramidBytes, totalBytes: pyramidBytes, overhead: 0, slackBytes: 0 };
+    return {
+      baseBytes: 0,
+      pyramidBytes: this.latestSummaryBytes,
+      totalBytes: this.latestSummaryBytes,
+      overhead: 0,
+      slackBytes: 0,
+    };
   }
   async readPackedRange(startSample: bigint, endSample: bigint, channels = this.channelCount): Promise<Uint8Array> {
     const response = await this.request({ type: 'pack', id: this.nextId++, startSample, endSample, channels });
@@ -485,7 +437,7 @@ export class SharedWorkerSampleStore implements SampleStore {
         action();
       };
       onAbort = (): void => {
-        this.worker.postMessage({ type: 'cancel-export', id } satisfies Request);
+        this.viewWorker.postMessage({ type: 'cancel-export', id } satisfies ViewRequest);
         finish(() => reject(new DOMException('Export aborted', 'AbortError')));
       };
       signal?.addEventListener('abort', onAbort, { once: true });
@@ -500,13 +452,13 @@ export class SharedWorkerSampleStore implements SampleStore {
         reject: (error) => finish(() => reject(error)),
       });
       try {
-        this.worker.postMessage({
+        this.viewWorker.postMessage({
           type: 'export-sr',
           id,
           ...(workspace ? { workspace } : {}),
           triggerSample,
           ...(acquisition ? { acquisition } : {}),
-        } satisfies Request);
+        } satisfies ViewRequest);
       } catch (error) {
         this.pending.delete(id);
         finish(() => reject(error instanceof Error ? error : new Error(String(error))));
@@ -514,74 +466,51 @@ export class SharedWorkerSampleStore implements SampleStore {
     });
   }
   connectPackedReader(port: MessagePort): void {
-    this.worker.postMessage({ type: 'reader', port } satisfies Request, [port]);
+    this.viewWorker.postMessage({ type: 'reader', port } satisfies ViewRequest, [port]);
   }
-  async finishStorage(): Promise<Extract<Response, { type: 'done' }>> {
-    this.worker.postMessage({ type: 'finish' } satisfies Request);
+  async finishStorage(): Promise<DoneResponse> {
+    this.viewWorker.postMessage({ type: 'finish' } satisfies ViewRequest);
     return this.done;
   }
-  async finishViews(): Promise<Extract<ViewResponse, { type: 'done' }>> {
-    this.viewWorker.postMessage({ type: 'finish' } satisfies ViewRequest);
-    return this.viewDone;
+  async finishViews(): Promise<DoneResponse> {
+    return this.finishStorage();
   }
-  async finish(): Promise<Extract<Response, { type: 'done' }>> {
-    const [stored] = await Promise.all([this.finishStorage(), this.finishViews()]);
-    return stored;
+  async finish(): Promise<DoneResponse> {
+    return this.finishStorage();
   }
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.worker.terminate();
-    this.viewWorker.terminate();
+    if (this.workerHealthy && this.terminal) releaseCaptureViewWorker(this.viewWorker);
+    else this.viewWorker.terminate();
     this.analogStore?.dispose();
     const error = new DOMException('Shared capture store disposed', 'AbortError');
     for (const item of this.pending.values()) item.reject(error);
     this.pending.clear();
-    for (const item of this.viewPending.values()) item.reject(error);
-    this.viewPending.clear();
     this.views.clear();
     this.pendingViews.clear();
     this.doneReject(error);
-    this.viewDoneReject(error);
   }
-  private failStorage(error: Error): void {
+  private fail(error: Error): void {
     if (this.failure) return;
+    this.workerHealthy = false;
     this.failure = error;
     for (const item of this.pending.values()) item.reject(error);
     this.pending.clear();
     this.doneReject(error);
-    this.worker.terminate();
-  }
-  private failView(error: Error): void {
-    if (this.viewFailure) return;
-    this.viewFailure = error;
-    for (const item of this.viewPending.values()) item.reject(error);
-    this.viewPending.clear();
-    this.viewDoneReject(error);
     this.viewWorker.terminate();
   }
-  private request(request: Extract<Request, { type: 'query' | 'edges' | 'pack' }>): Promise<Response> {
+  private request(
+    request: Extract<ViewRequest, { type: 'query' | 'query-many' | 'edges' | 'pack' }>,
+  ): Promise<ViewResponse> {
     if (this.failure) return Promise.reject(this.failure);
+    if (this.disposed) return Promise.reject(new DOMException('Shared capture store disposed', 'AbortError'));
     return new Promise((resolve, reject) => {
       this.pending.set(request.id, { resolve, reject });
       try {
-        this.worker.postMessage(request);
-      } catch (error) {
-        this.pending.delete(request.id);
-        reject(error instanceof Error ? error : new Error(String(error)));
-      }
-    });
-  }
-  private requestView(
-    request: Extract<ViewRequest, { type: 'query' | 'query-many' | 'edges' }>,
-  ): Promise<ViewResponse> {
-    if (this.viewFailure) return Promise.reject(this.viewFailure);
-    return new Promise((resolve, reject) => {
-      this.viewPending.set(request.id, { resolve, reject });
-      try {
         this.viewWorker.postMessage(request);
       } catch (error) {
-        this.viewPending.delete(request.id);
+        this.pending.delete(request.id);
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });

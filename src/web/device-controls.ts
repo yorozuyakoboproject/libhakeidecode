@@ -16,6 +16,7 @@ const DEFAULT_DEVICE_ID = 'demo';
 export class DeviceControls {
   onChange: (() => void) | null = null;
   onConnectionChange: (() => void) | null = null;
+  onModeChange: (() => void) | null = null;
   private busy = false;
   private timebaseOnly = false;
   private digitalRate = 0;
@@ -50,6 +51,7 @@ export class DeviceControls {
     if (remembered) select.value = remembered;
     else if (defaultDevice) select.value = defaultDevice.descriptor.id;
     this.bindDevices();
+    this.bindModeToggle();
     const connect = form.querySelector<HTMLButtonElement>('#connect-device');
     const disconnect = form.querySelector<HTMLButtonElement>('#disconnect-device');
     connect?.addEventListener('click', () => {
@@ -70,7 +72,9 @@ export class DeviceControls {
     });
     form.addEventListener('change', (event) => {
       if (event.target === mode) {
+        this.syncModeToggle();
         this.rememberCaptureMode();
+        this.onModeChange?.();
         return;
       }
       const targetId = (event.target as HTMLElement).id;
@@ -122,7 +126,35 @@ export class DeviceControls {
       void this.restoreAuthorizedDevices();
     } else if (this.devicesList.length) {
       this.refreshConnection();
-      translateDOM();
+      translateDOM(this.form);
+    }
+  }
+  private bindModeToggle(): void {
+    const toggle = this.form.querySelector<HTMLElement>('#capture-mode-toggle');
+    if (!toggle) return;
+    toggle.addEventListener('click', (event) => {
+      if (this.busy || this.connecting) return;
+      const button = (event.target as HTMLElement | null)?.closest<HTMLButtonElement>('button[data-mode]');
+      if (!button) return;
+      const next = button.dataset.mode === 'continuous' ? 'continuous' : 'single';
+      const select = this.control<HTMLSelectElement>('capture-mode');
+      if (select.value === next) return;
+      select.value = next;
+      this.syncModeToggle();
+      this.rememberCaptureMode();
+      this.onModeChange?.();
+    });
+  }
+  private syncModeToggle(): void {
+    const toggle = this.form.querySelector<HTMLElement>('#capture-mode-toggle');
+    if (!toggle) return;
+    const current = this.captureMode;
+    const disabled = this.busy || this.connecting;
+    for (const button of toggle.querySelectorAll<HTMLButtonElement>('button[data-mode]')) {
+      const active = button.dataset.mode === current;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-pressed', String(active));
+      button.disabled = disabled;
     }
   }
   dispose(): void {
@@ -333,7 +365,7 @@ export class DeviceControls {
     this.connectionError = null;
     this.refreshConnection();
     void this.refreshCapabilities();
-    translateDOM();
+    translateDOM(this.form);
   }
   private renderOptions(reset = false): void {
     const key = JSON.stringify([this.device.descriptor.id, this.device.descriptor.options]);
@@ -406,6 +438,7 @@ export class DeviceControls {
     container.hidden = !this.device.descriptor.options.some((option) => !option.hidden);
   }
   setBusy(busy: boolean): void {
+    if (this.busy === busy) return;
     this.busy = busy;
     this.refreshConnection();
   }
@@ -511,6 +544,7 @@ export class DeviceControls {
     row.hidden = device.connected === undefined && !this.configuring && !this.configurationError;
     this.control<HTMLSelectElement>('device-select').disabled = this.busy || this.connecting;
     this.control<HTMLSelectElement>('capture-mode').disabled = this.busy || this.connecting;
+    this.syncModeToggle();
     const connect = row.querySelector<HTMLButtonElement>('#connect-device')!,
       disconnect = row.querySelector<HTMLButtonElement>('#disconnect-device')!;
     connect.hidden = disconnect.hidden = device.connected === undefined;
@@ -519,7 +553,7 @@ export class DeviceControls {
     for (const input of this.form.querySelectorAll<HTMLInputElement | HTMLSelectElement>(
       '#device-options input, #device-options select, #device-sampling input, #device-sampling select',
     ))
-      input.disabled = this.busy || this.connecting || this.configuring;
+      input.disabled = this.busy || this.connecting;
     const status = row.querySelector<HTMLElement>('#device-connection-status')!;
     const error = this.connectionError ?? this.configurationError;
     status.textContent = error
@@ -645,7 +679,7 @@ export class DeviceControls {
           this.control(`device-option-${option.id}`).value = String(settings.configuration.options[option.id]);
       this.rememberOptions();
       this.rememberSampling();
-      translateDOM();
+      translateDOM(this.form);
       const key = JSON.stringify([
         device.descriptor.id,
         String(settings.configuration.sampleRate),
@@ -674,67 +708,129 @@ export class DeviceControls {
     this.samplingCapabilities = capabilities;
     this.timebaseOnly = !!capabilities.timebaseOnly;
     if (!this.timebaseOnly) this.digitalRate = configuration.sampleRate;
-    const container = this.form.querySelector('#device-sampling')!;
-    container.replaceChildren();
-    const label = document.createElement('label');
-    label.className = 'field';
-    label.hidden = this.timebaseOnly;
-    const caption = document.createElement('span');
-    this.caption(caption, 'capture.digitalSampleRate', t('capture.digitalSampleRate'));
-    label.append(caption);
-    this.numericControl(label, capabilities.sampleRate, configuration.sampleRate, 'sample-rate');
-    container.append(label);
-
-    if (capabilities.analogSampleRate) {
-      const analogLabel = document.createElement('label');
-      analogLabel.className = 'field';
-      const analogCaption = document.createElement('span');
-      this.caption(analogCaption, 'capture.analogSampleRate', t('capture.analogSampleRate'));
-      analogLabel.append(analogCaption);
-      this.numericControl(
-        analogLabel,
-        capabilities.analogSampleRate,
-        configuration.analogSampleRate ?? capabilities.analogSampleRate.default,
-        'analog-sample-rate',
-      );
-      container.append(analogLabel);
-    }
+    const container = this.form.querySelector<HTMLElement>('#device-sampling')!;
+    const existingRate = container.querySelector<HTMLSelectElement>('#sample-rate');
+    const existingAnalog = container.querySelector<HTMLSelectElement>('#analog-sample-rate');
+    const existingDuration = container.querySelector<HTMLSelectElement>('#capture-duration');
+    const hasAnalog = !!capabilities.analogSampleRate;
+    const reusable = !!existingRate && !!existingDuration && !!existingAnalog === hasAnalog;
 
     const seconds = Number(configuration.sampleCount) / configuration.sampleRate;
-    const duration = document.createElement('label');
-    duration.className = 'field';
-    const title = document.createElement('span');
-    this.caption(title, 'capture.captureDuration', 'Capture duration');
-    duration.append(title);
-    const input = document.createElement('select');
-    input.id = 'capture-duration';
-    input.required = true;
-    input.dataset.i18nAttrs = 'aria-label:capture.captureDuration';
     const cap = capabilities.sampleCount;
     const counts = cap.kind === 'list' ? cap.values : [cap.min, cap.max];
     const minimum = Math.min(...counts.map(Number)) / configuration.sampleRate;
     const maximum = Math.max(...counts.map(Number)) / configuration.sampleRate;
     const selected = this.durationSeconds ?? seconds;
-    const choices = new Set([minimum, maximum, selected]);
+    const durationChoices = new Set([minimum, maximum, selected]);
     for (let exponent = -9; exponent <= Math.ceil(Math.log10(maximum)); exponent++)
       for (const multiplier of [1, 2, 5]) {
         const value = Number((multiplier * 10 ** exponent).toPrecision(12));
-        if (value >= minimum && value <= maximum) choices.add(value);
+        if (value >= minimum && value <= maximum) durationChoices.add(value);
       }
-    for (const value of [...choices].sort((a, b) => a - b)) {
-      const item = document.createElement('option');
-      item.value = String(value);
-      item.textContent = formatDuration(value);
-      input.append(item);
+    const sortedDurations = [...durationChoices].sort((a, b) => a - b);
+
+    const syncOptions = (
+      select: HTMLSelectElement,
+      entries: readonly { value: string; text: string }[],
+      val: string,
+    ) => {
+      const same =
+        select.options.length === entries.length &&
+        entries.every(
+          (entry, index) =>
+            select.options[index]!.value === entry.value && select.options[index]!.textContent === entry.text,
+        );
+      if (!same) {
+        select.replaceChildren();
+        for (const entry of entries) {
+          const item = document.createElement('option');
+          item.value = entry.value;
+          item.textContent = entry.text;
+          select.append(item);
+        }
+      }
+      if (select.value !== val) select.value = val;
+    };
+
+    const rateEntries = (capability: NumericCapability<number | bigint>, value: number | bigint) => {
+      const choices = numericChoices(capability);
+      const list = choices.map((choice) => ({ value: String(choice), text: formatRate(Number(choice)) }));
+      if (!choices.some((choice) => String(choice) === String(value)))
+        list.push({ value: String(value), text: formatRate(Number(value)) });
+      return list;
+    };
+
+    if (reusable) {
+      const rateField = existingRate.closest<HTMLElement>('label.field');
+      if (rateField) rateField.hidden = this.timebaseOnly;
+      syncOptions(
+        existingRate,
+        rateEntries(capabilities.sampleRate, configuration.sampleRate),
+        String(configuration.sampleRate),
+      );
+      if (existingAnalog && capabilities.analogSampleRate) {
+        const analogVal = configuration.analogSampleRate ?? capabilities.analogSampleRate.default;
+        syncOptions(existingAnalog, rateEntries(capabilities.analogSampleRate, analogVal), String(analogVal));
+      }
+      syncOptions(
+        existingDuration,
+        sortedDurations.map((value) => ({ value: String(value), text: formatDuration(value) })),
+        String(selected),
+      );
+      const preview = container.querySelector<HTMLElement>('#capture-duration-preview');
+      const previewText = t('capture.durationPreview', { duration: formatDuration(seconds) });
+      if (preview && preview.textContent !== previewText) preview.textContent = previewText;
+    } else {
+      container.replaceChildren();
+      const label = document.createElement('label');
+      label.className = 'field';
+      label.hidden = this.timebaseOnly;
+      const caption = document.createElement('span');
+      this.caption(caption, 'capture.digitalSampleRate', t('capture.digitalSampleRate'));
+      label.append(caption);
+      this.numericControl(label, capabilities.sampleRate, configuration.sampleRate, 'sample-rate');
+      container.append(label);
+
+      if (capabilities.analogSampleRate) {
+        const analogLabel = document.createElement('label');
+        analogLabel.className = 'field';
+        const analogCaption = document.createElement('span');
+        this.caption(analogCaption, 'capture.analogSampleRate', t('capture.analogSampleRate'));
+        analogLabel.append(analogCaption);
+        this.numericControl(
+          analogLabel,
+          capabilities.analogSampleRate,
+          configuration.analogSampleRate ?? capabilities.analogSampleRate.default,
+          'analog-sample-rate',
+        );
+        container.append(analogLabel);
+      }
+
+      const duration = document.createElement('label');
+      duration.className = 'field';
+      const title = document.createElement('span');
+      this.caption(title, 'capture.captureDuration', 'Capture duration');
+      duration.append(title);
+      const input = document.createElement('select');
+      input.id = 'capture-duration';
+      input.required = true;
+      input.dataset.i18nAttrs = 'aria-label:capture.captureDuration';
+      for (const value of sortedDurations) {
+        const item = document.createElement('option');
+        item.value = String(value);
+        item.textContent = formatDuration(value);
+        input.append(item);
+      }
+      input.value = String(selected);
+      duration.append(input);
+      container.append(duration);
+      const preview = document.createElement('p');
+      preview.id = 'capture-duration-preview';
+      preview.className = 'hint';
+      preview.textContent = t('capture.durationPreview', { duration: formatDuration(seconds) });
+      container.append(preview);
     }
-    input.value = String(selected);
-    duration.append(input);
-    container.append(duration);
-    const preview = document.createElement('p');
-    preview.id = 'capture-duration-preview';
-    preview.className = 'hint';
-    preview.textContent = t('capture.durationPreview', { duration: formatDuration(seconds) });
-    container.append(preview);
+
     const streams = [
       ...(configuration.logicChannels
         ? [
@@ -762,13 +858,29 @@ export class DeviceControls {
         bits: timing.outputBits,
       })),
     ];
-    for (const stream of streams) {
-      const details = document.createElement('p');
-      details.className = 'hint';
-      details.dataset.streamPreview = stream.name;
-      details.textContent = `${stream.name} · ${formatRate(stream.sampleRate)}${stream.bits ? ` · ${stream.bits} bit` : ''} · ${t('capture.expectedSamples', { count: formatSampleCount(stream.count) })}`;
-      details.title = numberLabel(stream.count);
-      container.append(details);
+    const existingStreams = [...container.querySelectorAll<HTMLElement>('p[data-stream-preview]')];
+    const reuseStreams =
+      existingStreams.length === streams.length &&
+      streams.every((stream, index) => existingStreams[index]!.dataset.streamPreview === stream.name);
+    if (reuseStreams) {
+      streams.forEach((stream, index) => {
+        const details = existingStreams[index]!;
+        const text = `${stream.name} · ${formatRate(stream.sampleRate)}${stream.bits ? ` · ${stream.bits} bit` : ''} · ${t('capture.expectedSamples', { count: formatSampleCount(stream.count) })}`;
+        if (details.textContent !== text) {
+          details.textContent = text;
+          details.title = numberLabel(stream.count);
+        }
+      });
+    } else {
+      for (const node of existingStreams) node.remove();
+      for (const stream of streams) {
+        const details = document.createElement('p');
+        details.className = 'hint';
+        details.dataset.streamPreview = stream.name;
+        details.textContent = `${stream.name} · ${formatRate(stream.sampleRate)}${stream.bits ? ` · ${stream.bits} bit` : ''} · ${t('capture.expectedSamples', { count: formatSampleCount(stream.count) })}`;
+        details.title = numberLabel(stream.count);
+        container.append(details);
+      }
     }
   }
   private durationSamples(seconds: number, rate: number, capability: DeviceCapabilities['sampleCount']): bigint {
@@ -795,6 +907,7 @@ export class DeviceControls {
     try {
       if (localStorage.getItem(this.captureModeKey()) === 'continuous') mode.value = 'continuous';
     } catch {}
+    this.syncModeToggle();
   }
   private rememberCaptureMode(): void {
     try {

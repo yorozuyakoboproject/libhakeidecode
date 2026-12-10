@@ -38,6 +38,13 @@ import type { DecodeGraphNode, ProtocolBinding } from '../decoders/definition.js
 import type { DecodeProgressMessage } from './protocol.js';
 import type { OptionDeclaration, OptionValue } from '../libhakeidecode/types.js';
 import { SearchSelect, decoderSearchText } from './search-select.js';
+import {
+  disposeWorkerPools,
+  warmupAcquisitionWorker,
+  warmupCaptureViewWorker,
+  warmupDecodeWorker,
+  warmupRollingViewWorker,
+} from './worker-pool.js';
 import './preferences.js';
 import {
   errorLabel,
@@ -243,6 +250,12 @@ export class AnalyzerApp {
   private startingCapture = false;
   private liveUiFrame = 0;
   private lastRenderStatusAt = 0;
+  private lastLiveStatusAt = 0;
+  private saveProtocolsTimer: ReturnType<typeof setTimeout> | null = null;
+  private warmupTimer: ReturnType<typeof setTimeout> | null = null;
+  private channelControlsSignature = '';
+  private hasFrozenFrame = false;
+  private lastCursorMode = false;
   private acquisitionMemory: BudgetSnapshot | null = null;
   private transferProgress: TransferProgress | null = null;
   private showTransferPlaceholder = false;
@@ -311,17 +324,17 @@ export class AnalyzerApp {
       if (!protocol) return;
       protocol.name =
         element<HTMLInputElement>('protocol-name').value.trim().slice(0, 80) || decoderName(protocol.decoder);
-      this.renderProtocolList();
-      this.saveProtocols();
+      this.updateProtocolListItem(protocol);
+      this.scheduleSaveProtocols();
       this.renderer.schedule();
     });
     element<HTMLInputElement>('protocol-color').addEventListener('input', () => {
       const protocol = this.selectedProtocol;
       if (!protocol) return;
       protocol.color = element<HTMLInputElement>('protocol-color').value;
-      this.renderProtocolList();
+      this.updateProtocolListItem(protocol);
       this.renderDecoderTracks();
-      this.saveProtocols();
+      this.scheduleSaveProtocols();
       this.renderer.schedule();
     });
     element<HTMLFormElement>('decoder-form').addEventListener('submit', (event) => {
@@ -345,6 +358,9 @@ export class AnalyzerApp {
     element('open-file').addEventListener('click', () => element<HTMLInputElement>('file-input').click());
     element('empty-open-file').addEventListener('click', () => element<HTMLInputElement>('file-input').click());
     element('empty-run-capture').addEventListener('click', () => {
+      void this.startCapture();
+    });
+    element('toolbar-run-capture').addEventListener('click', () => {
       void this.startCapture();
     });
     const wavePanel = element('wave-panel');
@@ -391,6 +407,7 @@ export class AnalyzerApp {
       this.refreshProtocolMappings();
       this.renderChannelControls();
       this.renderStatus();
+      this.scheduleWarmup(0);
       this.runFirstCapture();
     };
     this.deviceControls.onChange = () => {
@@ -401,7 +418,11 @@ export class AnalyzerApp {
       this.renderChannelControls();
       this.setStatus('ready', 'status.updated');
       this.updateMemoryUsage();
+      this.scheduleWarmup();
       this.runFirstCapture();
+    };
+    this.deviceControls.onModeChange = () => {
+      this.scheduleWarmup(0);
     };
     this.updateMemoryUsage();
     element('cancel').addEventListener('click', () => this.cancelTask());
@@ -430,26 +451,82 @@ export class AnalyzerApp {
       void this.saveCapture();
     });
     this.onKeyDown = (event) => {
-      if ((event.target as HTMLElement)?.matches('input,select,textarea')) return;
-      if (event.key === '+' || event.key === '=') this.renderer.zoom(2);
-      else if (event.key === '-') this.renderer.zoom(0.5);
-      else if (event.key === '0') this.renderer.fit();
-      else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target?.matches('input,select,textarea') || target?.isContentEditable) return;
+      if (document.querySelector('dialog[open]')) return;
+      const hasMod = event.ctrlKey || event.metaKey || event.altKey;
+      if (event.code === 'Space' && !hasMod) {
+        if (target?.matches('button,a,summary,[role="button"]')) return;
         event.preventDefault();
-        this.renderer.pan(
-          scaleSamples(this.renderer.end - this.renderer.start, event.key === 'ArrowLeft' ? -0.2 : 0.2),
-        );
-      } else if (event.key === 'Escape') this.cancelTask();
+        void this.startCapture();
+        return;
+      }
+      if (event.key === 'Escape') {
+        if (this.renderer.cursorMode) {
+          this.renderer.cursorMode = false;
+          this.updateViewport();
+          this.renderer.schedule();
+        } else if (this.captureAbort) {
+          this.stopCapture();
+        } else if (this.importAbort || this.saveAbort || this.state === 'decoding') {
+          this.cancelTask();
+        }
+        return;
+      }
+      if (hasMod) return;
+      const key = event.key.toLowerCase();
+      if (key === 'c' || key === 'm') {
+        if (!this.capture) return;
+        this.renderer.cursorMode = !this.renderer.cursorMode;
+        this.updateViewport();
+        this.renderer.schedule();
+      } else if (event.key === '+' || event.key === '=' || key === 'w') {
+        this.renderer.zoom(2, this.renderer.hoverAnchor());
+      } else if (event.key === '-' || key === 's') {
+        this.renderer.zoom(0.5, this.renderer.hoverAnchor());
+      } else if (event.key === '0' || key === 'f') {
+        this.renderer.fit();
+      } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || key === 'a' || key === 'd') {
+        if (event.key.startsWith('Arrow')) event.preventDefault();
+        const left = event.key === 'ArrowLeft' || key === 'a';
+        const step = event.shiftKey ? 0.5 : 0.2;
+        this.renderer.pan(scaleSamples(this.renderer.end - this.renderer.start, left ? -step : step));
+      }
     };
     document.addEventListener('keydown', this.onKeyDown);
     this.syncTraces();
     this.selectProtocol(this.selectedId, false);
     this.refreshProtocolMappings();
     this.renderChannelControls();
+    this.syncStatusPlaceholders();
     this.runFirstCapture();
+    this.scheduleWarmup();
+  }
+
+  private scheduleWarmup(delayMs = 80): void {
+    if (this.warmupTimer !== null) clearTimeout(this.warmupTimer);
+    this.warmupTimer = setTimeout(() => {
+      this.warmupTimer = null;
+      const device = this.deviceControls.device;
+      if (device.connected !== false) warmupAcquisitionWorker(device.descriptor.id, device.initialization);
+      warmupCaptureViewWorker();
+      warmupRollingViewWorker();
+      if (this.protocols.length) {
+        warmupDecodeWorker([...new Set(this.protocols.map((protocol) => protocol.decoder))]);
+      }
+    }, delayMs);
   }
 
   dispose(): void {
+    if (this.warmupTimer !== null) {
+      clearTimeout(this.warmupTimer);
+      this.warmupTimer = null;
+    }
+    if (this.saveProtocolsTimer !== null) {
+      clearTimeout(this.saveProtocolsTimer);
+      this.saveProtocolsTimer = null;
+      this.saveProtocols();
+    }
     if (this.initialRevealTimer !== null) {
       clearTimeout(this.initialRevealTimer);
       this.initialRevealTimer = null;
@@ -468,6 +545,7 @@ export class AnalyzerApp {
     for (const client of this.deviceClients.values()) client.dispose();
     this.deviceClients.clear();
     this.renderer.dispose();
+    disposeWorkerPools();
   }
 
   refreshComponents(drivers?: readonly DriverDefinition[]): void {
@@ -637,7 +715,18 @@ export class AnalyzerApp {
           : (restored[0]?.id ?? null);
     } catch {}
   }
+  private scheduleSaveProtocols(): void {
+    if (this.saveProtocolsTimer !== null) clearTimeout(this.saveProtocolsTimer);
+    this.saveProtocolsTimer = setTimeout(() => {
+      this.saveProtocolsTimer = null;
+      this.saveProtocols();
+    }, 180);
+  }
   private saveProtocols(): void {
+    if (this.saveProtocolsTimer !== null) {
+      clearTimeout(this.saveProtocolsTimer);
+      this.saveProtocolsTimer = null;
+    }
     this.hasSavedProtocols = true;
     try {
       const payload: SavedProtocolsState = {
@@ -804,6 +893,7 @@ export class AnalyzerApp {
     this.selectProtocol(protocol.id, false);
     this.saveProtocols();
     this.saveRowOrder();
+    this.scheduleWarmup(0);
     if (decode) {
       if (this.captureAbort) this.scheduleLiveDecode();
       else void this.runProtocols([protocol]);
@@ -887,6 +977,20 @@ export class AnalyzerApp {
   private syncTraces(): void {
     this.renderer.protocols = this.protocols;
     this.renderer.schedule();
+  }
+  private updateProtocolListItem(protocol: ProtocolInstance): void {
+    const item = element('protocol-list').querySelector<HTMLElement>(`[data-protocol-id="${CSS.escape(protocol.id)}"]`);
+    if (!item) {
+      this.renderProtocolList();
+      return;
+    }
+    const dot = item.querySelector<HTMLElement>('i');
+    if (dot) dot.style.backgroundColor = protocol.color;
+    const name = item.querySelector<HTMLElement>('span:not(.protocol-grip)');
+    if (name) {
+      name.textContent = protocol.name;
+      name.title = protocol.name;
+    }
   }
   private renderProtocolList(): void {
     const list = element('protocol-list');
@@ -981,7 +1085,8 @@ export class AnalyzerApp {
       }
     }
     element('decoder-advanced').hidden = advanced === 0;
-    translateDOM();
+    translateDOM(element('decoder-options'));
+    translateDOM(element('advanced-options'));
   }
   private commitForm(): void {
     const protocol = this.selectedProtocol;
@@ -1100,7 +1205,7 @@ export class AnalyzerApp {
       });
       container.append(label);
     }
-    translateDOM();
+    translateDOM(container);
   }
   private refreshProtocolMappings(): void {
     const capture = this.capture;
@@ -1116,7 +1221,7 @@ export class AnalyzerApp {
         if (typeof value !== 'number') continue;
         const physical = this.mappingChannels[value],
           next = physical === undefined ? -1 : channels.indexOf(physical);
-        if (!keys.has(key) || device !== this.mappingDevice || next < 0) delete protocol.mapping[key];
+        if (!keys.has(key) || next < 0) delete protocol.mapping[key];
         else protocol.mapping[key] = next;
       }
     }
@@ -1159,6 +1264,7 @@ export class AnalyzerApp {
     }
     this.selectProtocol(protocol.id, false);
     this.saveProtocols();
+    this.scheduleWarmup(0);
     void this.startDecode();
   }
   private downstreamOf(id: string): ProtocolInstance[] {
@@ -1211,7 +1317,7 @@ export class AnalyzerApp {
     }
     binary.hidden = !definition.ui.binaryOutputs?.length;
     this.renderDecoderTracks();
-    translateDOM();
+    translateDOM(element('protocol-editor'));
   }
   private renderDecoderTracks(): void {
     const container = element('decoder-tracks');
@@ -1298,8 +1404,8 @@ export class AnalyzerApp {
           element<HTMLInputElement>('protocol-color').value = protocol.color;
           this.renderDecoderTracks();
         }
-        this.renderProtocolList();
-        this.saveProtocols();
+        this.updateProtocolListItem(protocol);
+        this.scheduleSaveProtocols();
         this.renderer.schedule();
       },
       onMappingChange: (key, value) => {
@@ -1516,24 +1622,45 @@ export class AnalyzerApp {
     }
     if (this.captureAbort) return;
     const previous = this.capture;
-    const previousViewport =
-      previous && this.renderer.end > this.renderer.start
-        ? { start: this.renderer.start, end: this.renderer.end, sampleRate: previous.store.samplerate }
+    const previousZoom =
+      previous && this.renderer.viewportModified && this.renderer.end > this.renderer.start
+        ? {
+            span: this.renderer.end - this.renderer.start,
+            sampleRate: previous.store.samplerate,
+            driverId: previous.deviceChannels?.driverId ?? null,
+            targetSamples: previous.acquisition?.targetSamples ?? previous.store.length,
+          }
         : null;
-    const initialView = (capture: Capture): [bigint, bigint] | undefined => {
-      if (!previousViewport) return undefined;
-      const rate = BigInt(capture.store.samplerate),
-        sourceRate = BigInt(previousViewport.sampleRate);
-      const start = (previousViewport.start * rate) / sourceRate;
-      const end = (previousViewport.end * rate + sourceRate - 1n) / sourceRate;
-      const limit = capture.acquisition?.targetSamples ?? capture.store.length;
-      return start >= 0n && end > start && end <= limit ? [start, end] : undefined;
-    };
     const device = this.deviceControls.device,
       configuration = this.deviceControls.configuration(),
       mode = this.deviceControls.captureMode,
       deviceNameKey = `driver.${device.descriptor.id}.name`,
       nameKey = hasMessage(deviceNameKey) ? (deviceNameKey as MessageKey) : undefined;
+    const initialView = (capture: Capture): [bigint, bigint] | undefined => {
+      if (!previousZoom) return undefined;
+      const limit = capture.acquisition?.targetSamples ?? capture.store.length;
+      if (limit <= 0n) return undefined;
+      if (mode === 'continuous') {
+        const sameConfig =
+          previousZoom.driverId === device.descriptor.id &&
+          previousZoom.sampleRate === capture.store.samplerate &&
+          previousZoom.targetSamples === limit;
+        if (!sameConfig) return undefined;
+        return previousZoom.span > 0n && previousZoom.span < limit ? [0n, previousZoom.span] : undefined;
+      }
+      if (capture.triggerSample > 0n && previousZoom.driverId === device.descriptor.id) {
+        const rate = BigInt(capture.store.samplerate),
+          sourceRate = BigInt(previousZoom.sampleRate);
+        const span = (previousZoom.span * rate + sourceRate - 1n) / sourceRate;
+        if (span > 0n && span < limit) {
+          const half = span / 2n;
+          const start = capture.triggerSample > half ? capture.triggerSample - half : 0n;
+          const end = start + span <= limit ? start + span : limit;
+          return end > start ? [end - span > 0n ? end - span : 0n, end] : undefined;
+        }
+      }
+      return undefined;
+    };
     const revealAtomic = atomicReveal && mode === 'single';
     const releaseAtomicReveal = (): void => {
       if (this.initialRevealTimer !== null) {
@@ -1555,7 +1682,8 @@ export class AnalyzerApp {
       stop = new AbortController();
     this.captureAbort = abort;
     this.captureStop = stop;
-    this.clearCaptureForAcquisition(device.connected !== undefined);
+    this.lastLiveStatusAt = 0;
+    this.prepareCaptureForAcquisition(device.connected !== undefined);
     const heading = element('capture-name');
     if (nameKey) heading.dataset.i18n = nameKey;
     else delete heading.dataset.i18n;
@@ -1581,13 +1709,20 @@ export class AnalyzerApp {
         onProgress: (samples, memory) => {
           if (token !== this.version) return;
           this.acquisitionMemory = memory;
+          const now = performance.now();
+          if (now - this.lastLiveStatusAt < 48) return;
+          this.lastLiveStatusAt = now;
           this.updateMemoryUsage();
           if (!stop.signal.aborted && this.state !== 'decoding')
-            this.setStatus('loading', mode === 'continuous' ? 'capture.continuousProgress' : 'capture.progress', {
-              duration: padMetric(formatStableDuration(Number(samples) / configuration.sampleRate), 8),
-              target: formatDuration(Number(configuration.sampleCount) / configuration.sampleRate),
-              memory: padMetric((memory.usedBytes / 1048576).toFixed(2), 6),
-            });
+            this.updateStatusText(
+              'loading',
+              mode === 'continuous' ? 'capture.continuousProgress' : 'capture.progress',
+              {
+                duration: padMetric(formatStableDuration(Number(samples) / configuration.sampleRate), 8),
+                target: formatDuration(Number(configuration.sampleCount) / configuration.sampleRate),
+                memory: padMetric((memory.usedBytes / 1048576).toFixed(2), 6),
+              },
+            );
         },
         onCapture: (capture) => {
           if (token !== this.version) return;
@@ -1595,7 +1730,13 @@ export class AnalyzerApp {
           const diagnostics = capture.diagnostics;
           let stageStarted = performance.now();
           if (!this.capture) {
-            this.setCapture(capture, false, true, initialView(capture));
+            this.hasFrozenFrame = false;
+            const view = initialView(capture);
+            this.setCapture(capture, false, true, view);
+            if (mode === 'continuous') {
+              this.renderer.setContinuousFollow(true, !!view);
+              this.renderer.setLiveCapture(true);
+            }
             this.renderer.updateCapture(capture);
             this.updateViewport(true);
             if (diagnostics) addStageTiming(diagnostics.ui.captureRefresh, performance.now() - stageStarted);
@@ -1635,12 +1776,20 @@ export class AnalyzerApp {
       this.captureAbort = null;
       this.captureStop = null;
       this.acquisitionMemory = null;
+      this.hasFrozenFrame = false;
       capture.nameKey = nameKey;
-      if (!this.capture) this.setCapture(capture, false, true, initialView(capture));
-      else {
+      if (!this.capture) {
+        this.renderer.setLiveCapture(false);
+        this.setCapture(capture, false, true, initialView(capture));
+      } else {
         this.capture = capture;
-        this.flushLiveCaptureView();
+        if (this.liveUiFrame) {
+          cancelAnimationFrame(this.liveUiFrame);
+          this.liveUiFrame = 0;
+        }
+        this.renderer.finishCapture(capture);
         this.updateCaptureLabels();
+        this.updateViewport(true);
       }
       this.setStatus('ready', 'status.ready');
       this.updateMemoryUsage();
@@ -1656,7 +1805,8 @@ export class AnalyzerApp {
       this.captureAbort = null;
       this.captureStop = null;
       this.acquisitionMemory = null;
-      if (this.capture) this.clearCaptureView();
+      this.renderer.setLiveCapture(false);
+      if (this.capture || this.hasFrozenFrame) this.clearCaptureView();
       else this.updateMemoryUsage();
       if (stop.signal.aborted && error === stop.signal.reason) {
         this.setStatus('ready', 'device.stopped');
@@ -1673,6 +1823,8 @@ export class AnalyzerApp {
       );
     } finally {
       if (token === this.version) {
+        this.renderer.setLiveCapture(false);
+        this.hasFrozenFrame = false;
         this.showTransferPlaceholder = false;
         this.syncEmptyState();
         this.renderTransferProgress();
@@ -1689,13 +1841,24 @@ export class AnalyzerApp {
       this.showTransferPlaceholder = false;
       this.renderTransferProgress();
     }
+    this.hasFrozenFrame = false;
     if (this.capture && this.capture !== capture) this.releaseCapture(this.capture);
     this.capture = capture;
     this.selectingDeviceChannels = !!capture.deviceChannels;
+    const nextDevice = capture.deviceChannels?.driverId ?? 'file';
+    const nextChannels =
+      capture.deviceChannels?.logic ??
+      Array.from({ length: capture.logicChannelCount ?? capture.store.channelCount }, (_, i) => i);
+    const sameMapping =
+      live &&
+      !capture.workspace &&
+      this.mappingDevice === nextDevice &&
+      nextChannels.length === this.mappingChannels.length &&
+      nextChannels.every((channel, index) => channel === this.mappingChannels[index]);
     for (const protocol of this.protocols) {
-      this.clearProtocol(protocol);
+      this.clearProtocol(protocol, true);
     }
-    this.refreshProtocolMappings();
+    if (!sameMapping) this.refreshProtocolMappings();
     if (capture.workspace) {
       this.protocols = capture.workspace.protocols.map((p) => this.createProtocol(p));
       this.selectedId = capture.workspace.selectedId;
@@ -1709,7 +1872,13 @@ export class AnalyzerApp {
     }
     this.updateCaptureLabels();
     this.syncEmptyState();
-    this.selectProtocol(this.selectedId, false);
+    if (!live || capture.workspace) {
+      this.selectProtocol(this.selectedId, false);
+    } else {
+      this.renderer.selectedProtocolId = this.selectedId;
+      this.renderer.decoder = this.decoder;
+      this.updateDecodeSummary();
+    }
     if (capture.workspace) {
       this.renderer.cursorA = capture.workspace.cursorA ?? capture.workspace.cursor;
       this.renderer.cursorB = capture.workspace.cursorB ?? null;
@@ -1735,8 +1904,18 @@ export class AnalyzerApp {
     const device = this.selectingDeviceChannels || !capture || !!selection;
     const matching = selection?.driverId === this.deviceControls.device.descriptor.id;
     const list = element('channel-list');
-    list.replaceChildren();
-    let enabled = 0;
+    const items: {
+      kind: 'logic' | 'analog';
+      analog: boolean;
+      prefix: string;
+      id: number;
+      index: number;
+      checked: boolean;
+      disabled: boolean;
+      tagText: string;
+      name: string | null;
+    }[] = [];
+    let signature = `${device ? 1 : 0}|${matching ? 1 : 0}|${this.deviceControls.device.descriptor.id}|${capture ? 1 : 0}`;
     for (const kind of ['logic', 'analog'] as const) {
       const analog = kind === 'analog',
         prefix = analog ? 'A' : 'D';
@@ -1751,65 +1930,105 @@ export class AnalyzerApp {
         : Array.from({ length: capturedCount }, (_, index) => index);
       for (const id of ids) {
         const index = device ? (matching ? selection![kind].indexOf(id) : -1) : id;
-        const chip = document.createElement('label');
-        chip.className = analog ? 'channel-chip analog-chip' : 'channel-chip';
-        chip.style.setProperty('--channel-color', `var(--channel-${id % 8})`);
-        const check = document.createElement('input');
-        check.type = 'checkbox';
-        check.dataset.channelKind = kind;
-        check.dataset.channelId = String(id);
-        check.checked = device
+        const checked = device
           ? selected.includes(id)
           : analog
             ? this.renderer.analogChannels.includes(index)
             : this.renderer.channels.includes(index);
-        check.disabled = !!this.captureAbort || (device && !this.deviceControls.channelAvailable(kind, id));
-        check.setAttribute(
-          'aria-label',
-          t(device ? 'channels.capture' : 'channels.display', {
-            channel: device ? this.deviceControls.channelName(kind, id) : `${prefix}${id}`,
-          }),
-        );
-        if (check.checked) enabled++;
-        const tag = document.createElement('strong');
-        tag.textContent = device ? this.deviceControls.channelName(kind, id) : `${prefix}${id}`;
-        chip.append(check, tag);
-        if (capture && index >= 0) {
-          const name = analog ? capture.analogChannels![index]!.name : capture.labels[index]!;
-          const label = document.createElement('span');
-          label.className = 'channel-name';
-          label.textContent = name;
-          label.title = name;
-          chip.append(label);
-          const configure = document.createElement('button');
-          configure.type = 'button';
-          configure.className = 'channel-settings';
-          configure.textContent = '⚙';
-          configure.setAttribute(
-            'aria-label',
-            `${t(analog ? 'analog.settings' : 'channels.digitalSettings')} · ${prefix}${id}`,
-          );
-          configure.title = configure.getAttribute('aria-label')!;
-          configure.addEventListener('click', () =>
-            analog ? this.configureAnalog(index) : this.configureDigital(index),
-          );
-          chip.append(configure);
-        }
-        check.addEventListener('change', () => {
-          if (this.captureAbort) return;
-          if (device) this.deviceControls.selectChannel(kind, id, check.checked);
-          if (index >= 0) {
-            const visible = new Set(analog ? this.renderer.analogChannels : this.renderer.channels);
-            if (check.checked) visible.add(index);
-            else visible.delete(index);
-            if (analog) this.renderer.analogChannels = [...visible];
-            else this.renderer.channels = [...visible];
-            this.renderer.schedule();
-          }
-          element('channel-badge').textContent = String(list.querySelectorAll('input[type="checkbox"]:checked').length);
-        });
-        list.append(chip);
+        const disabled = !!this.captureAbort || (device && !this.deviceControls.channelAvailable(kind, id));
+        const tagText = device ? this.deviceControls.channelName(kind, id) : `${prefix}${id}`;
+        const name =
+          capture && index >= 0 ? (analog ? capture.analogChannels![index]!.name : capture.labels[index]!) : null;
+        signature += `|${kind}:${id}:${index}:${name !== null ? 1 : 0}`;
+        items.push({ kind, analog, prefix, id, index, checked, disabled, tagText, name });
       }
+    }
+    let enabled = 0;
+    if (signature === this.channelControlsSignature && list.children.length === items.length) {
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i]!;
+        const chip = list.children[i] as HTMLElement;
+        const check = chip.querySelector<HTMLInputElement>('input[type="checkbox"]');
+        if (check) {
+          if (check.checked !== item.checked) check.checked = item.checked;
+          if (check.disabled !== item.disabled) check.disabled = item.disabled;
+        }
+        if (item.checked) enabled++;
+        const tag = chip.querySelector('strong');
+        if (tag && tag.textContent !== item.tagText) tag.textContent = item.tagText;
+        if (item.name !== null) {
+          const label = chip.querySelector<HTMLElement>('.channel-name');
+          if (label && label.textContent !== item.name) {
+            label.textContent = item.name;
+            label.title = item.name;
+          }
+        }
+      }
+      element('channel-badge').textContent = String(enabled);
+      return;
+    }
+    this.channelControlsSignature = signature;
+    list.replaceChildren();
+    for (const item of items) {
+      const { kind, analog, prefix, id, index } = item;
+      const chip = document.createElement('div');
+      chip.className = analog ? 'channel-chip analog-chip' : 'channel-chip';
+      chip.style.setProperty('--channel-color', `var(--channel-${id % 8})`);
+      const main = document.createElement('label');
+      main.className = 'channel-chip-main';
+      const check = document.createElement('input');
+      check.type = 'checkbox';
+      check.dataset.channelKind = kind;
+      check.dataset.channelId = String(id);
+      check.checked = item.checked;
+      check.disabled = item.disabled;
+      check.setAttribute(
+        'aria-label',
+        t(device ? 'channels.capture' : 'channels.display', {
+          channel: item.tagText,
+        }),
+      );
+      if (check.checked) enabled++;
+      const tag = document.createElement('strong');
+      tag.textContent = item.tagText;
+      main.append(check, tag);
+      if (item.name !== null) {
+        const label = document.createElement('span');
+        label.className = 'channel-name';
+        label.textContent = item.name;
+        label.title = item.name;
+        main.append(label);
+      }
+      chip.append(main);
+      if (item.name !== null) {
+        const configure = document.createElement('button');
+        configure.type = 'button';
+        configure.className = 'channel-settings';
+        configure.textContent = '⚙';
+        configure.setAttribute(
+          'aria-label',
+          `${t(analog ? 'analog.settings' : 'channels.digitalSettings')} · ${prefix}${id}`,
+        );
+        configure.title = configure.getAttribute('aria-label')!;
+        configure.addEventListener('click', () =>
+          analog ? this.configureAnalog(index) : this.configureDigital(index),
+        );
+        chip.append(configure);
+      }
+      check.addEventListener('change', () => {
+        if (this.captureAbort) return;
+        if (device) this.deviceControls.selectChannel(kind, id, check.checked);
+        if (index >= 0) {
+          const visible = new Set(analog ? this.renderer.analogChannels : this.renderer.channels);
+          if (check.checked) visible.add(index);
+          else visible.delete(index);
+          if (analog) this.renderer.analogChannels = [...visible];
+          else this.renderer.channels = [...visible];
+          this.renderer.schedule();
+        }
+        element('channel-badge').textContent = String(list.querySelectorAll('input[type="checkbox"]:checked').length);
+      });
+      list.append(chip);
     }
     element('channel-badge').textContent = String(enabled);
   }
@@ -1906,23 +2125,32 @@ export class AnalyzerApp {
     if (!selection || physical === undefined) return;
     storeWaveSettings(waveSettingsKey(selection.driverId, 'analog', physical), { name, settings });
   }
-  private clearCaptureForAcquisition(keepTransferPlaceholder = false): void {
+  private prepareCaptureForAcquisition(keepTransferPlaceholder = false): void {
     const previous = this.capture;
+    this.hasFrozenFrame = !!previous;
+    this.transferProgress = null;
+    this.showTransferPlaceholder = keepTransferPlaceholder;
+    this.renderTransferProgress();
+    this.renderer.freezeForCapture();
+    this.capture = null;
     this.releaseCapture(previous);
-    this.clearCaptureView(keepTransferPlaceholder);
+    for (const protocol of this.protocols) this.clearProtocol(protocol, true);
+    this.updateDecodeSummary();
+    this.syncEmptyState();
   }
   private releaseCapture(capture: Capture | null): void {
     if (!capture) return;
     if ('dispose' in capture.store && typeof capture.store.dispose === 'function') capture.store.dispose();
   }
   private clearCaptureView(keepTransferPlaceholder = false): void {
+    this.hasFrozenFrame = false;
     this.transferProgress = null;
     this.showTransferPlaceholder = keepTransferPlaceholder;
     this.renderTransferProgress();
     this.capture = null;
     this.refreshProtocolMappings();
     this.renderer.clearCapture();
-    for (const protocol of this.protocols) this.clearProtocol(protocol);
+    for (const protocol of this.protocols) this.clearProtocol(protocol, true);
     element('capture-name').dataset.i18n = 'capture.empty';
     element('capture-name').textContent = t('capture.empty');
     if (this.captureAbort) {
@@ -1942,6 +2170,7 @@ export class AnalyzerApp {
     const renderStatus = element('render-status');
     renderStatus.textContent = '—';
     renderStatus.title = '';
+    this.syncStatusPlaceholders();
     this.syncEmptyState();
     this.renderChannelControls();
     this.updateDecodeSummary();
@@ -2032,16 +2261,6 @@ export class AnalyzerApp {
   }
   async decodeAll(): Promise<void> {
     await this.runProtocols(this.protocols);
-  }
-  private flushLiveCaptureView(): void {
-    if (this.liveUiFrame) {
-      cancelAnimationFrame(this.liveUiFrame);
-      this.liveUiFrame = 0;
-    }
-    if (this.capture) {
-      this.renderer.updateCapture(this.capture);
-      this.updateViewport(true);
-    }
   }
   private scheduleLiveDecode(): void {
     const capture = this.capture;
@@ -2403,6 +2622,7 @@ export class AnalyzerApp {
     this.captureAbort = null;
     this.captureStop = null;
     this.acquisitionMemory = null;
+    this.renderer.setLiveCapture(false);
     this.updateMemoryUsage();
     this.importAbort?.abort();
     this.importAbort = null;
@@ -2412,7 +2632,7 @@ export class AnalyzerApp {
     if (update) this.setStatus('cancelled', 'status.cancelled');
     else if (this.state === 'loading' || this.state === 'decoding') this.state = 'ready';
   }
-  private clearProtocol(protocol: ProtocolInstance): void {
+  private clearProtocol(protocol: ProtocolInstance, silent = false): void {
     protocol.frameCount = 0;
     protocol.annotationCount = 0;
     protocol.resultBytes = 0;
@@ -2421,10 +2641,13 @@ export class AnalyzerApp {
     protocol.progress = 0;
     protocol.state = 'ready';
     protocol.error = null;
-    this.renderer.schedule();
-    this.updateDecodeSummary();
+    if (!silent) {
+      this.renderer.schedule();
+      this.updateDecodeSummary();
+    }
   }
   workspaceSettings(): WorkspaceSettings {
+    if (this.saveProtocolsTimer !== null) this.saveProtocols();
     this.commitForm();
     const rowOrder = this.renderer.getRowOrder();
     return {
@@ -2526,44 +2749,80 @@ export class AnalyzerApp {
     this.statusMessage = { key, params };
     this.renderStatus();
   }
+  private updateStatusText(state: AnalyzerApp['state'], key: MessageKey, params: MessageParams = {}): void {
+    const prevState = this.state;
+    this.state = state;
+    this.statusMessage = { key, params };
+    if (prevState !== state) {
+      this.renderStatus();
+      return;
+    }
+    const message = t(key, params);
+    const decodeState = element('decode-state');
+    if (decodeState.textContent !== message) decodeState.textContent = message;
+    const statusText = element('status-text');
+    if (statusText.textContent !== message) {
+      statusText.textContent = message;
+      statusText.title = message;
+    }
+  }
+  private syncStatusPlaceholders(): void {
+    for (const id of ['memory-status', 'render-status']) {
+      const node = element(id);
+      const text = node.textContent?.trim() ?? '';
+      node.hidden = !text || text === '—';
+    }
+  }
   private syncEmptyState(): void {
     const hasCapture = !!this.capture;
-    const hideEmpty = hasCapture || this.firstRunCapturePending || this.initialRevealPending;
+    const acquiring = !!this.captureAbort;
+    const hideEmpty = hasCapture || acquiring || this.firstRunCapturePending || this.initialRevealPending;
     element('wave-empty').hidden = hideEmpty;
-    element('time-axis').hidden = !hasCapture;
-    element('capture-heading').classList.toggle('is-empty', !hideEmpty && !this.captureAbort);
-    element('capture-metrics').hidden = !hasCapture && !this.captureAbort;
+    element('time-axis').hidden = !hasCapture && !this.hasFrozenFrame;
+    element('wave-panel').classList.toggle('is-acquiring', acquiring);
+    element('capture-heading').classList.toggle('is-empty', !hideEmpty && !acquiring);
+    element('capture-metrics').hidden = !hasCapture && !acquiring;
   }
   private renderStatus(): void {
     const message = t(this.statusMessage.key, this.statusMessage.params);
-    element('decode-state').textContent = message;
+    const decodeState = element('decode-state');
+    if (decodeState.textContent !== message) decodeState.textContent = message;
     const statusText = element('status-text');
-    statusText.textContent = message;
-    statusText.title = message;
+    if (statusText.textContent !== message) {
+      statusText.textContent = message;
+      statusText.title = message;
+    }
+    const running = !!this.captureAbort;
     const run = element<HTMLButtonElement>('run-capture');
-    const runKey = this.captureAbort
-      ? this.captureStop?.signal.aborted
-        ? 'device.stopping'
-        : 'device.stop'
-      : 'device.run';
-    run.dataset.i18n = runKey;
-    run.textContent = t(runKey);
-    run.formNoValidate = !!this.captureAbort;
-    run.disabled = this.captureAbort
+    const runKey = running ? (this.captureStop?.signal.aborted ? 'device.stopping' : 'device.stop') : 'device.run';
+    const runText = t(runKey);
+    const runDisabled = running
       ? !!this.captureStop?.signal.aborted
       : this.state === 'loading' || !this.deviceControls.ready;
-    const emptyRun = element<HTMLButtonElement>('empty-run-capture');
-    emptyRun.dataset.i18n = runKey;
-    emptyRun.textContent = run.textContent;
-    emptyRun.disabled = run.disabled;
+    if (run.dataset.i18n !== runKey) run.dataset.i18n = runKey;
+    if (run.textContent !== runText) run.textContent = runText;
+    run.formNoValidate = running;
+    if (run.disabled !== runDisabled) run.disabled = runDisabled;
+    run.classList.toggle('is-running', running);
+    for (const id of ['empty-run-capture', 'toolbar-run-capture']) {
+      const button = element<HTMLButtonElement>(id);
+      if (button.dataset.i18n !== runKey) button.dataset.i18n = runKey;
+      if (button.textContent !== runText) button.textContent = runText;
+      if (button.disabled !== runDisabled) button.disabled = runDisabled;
+      button.classList.toggle('is-running', running);
+    }
     this.syncEmptyState();
-    this.deviceControls.setBusy(!!this.captureAbort);
-    this.signalControls.setBusy(!!this.captureAbort);
-    for (const check of element('channel-list').querySelectorAll<HTMLInputElement>('input[type="checkbox"]'))
-      check.disabled = !!this.captureAbort;
-    element<HTMLButtonElement>('save-capture').disabled = !this.capture?.store.length || !!this.saveAbort;
-    element<HTMLButtonElement>('cancel').disabled =
-      this.state !== 'decoding' && this.state !== 'loading' && !this.saveAbort;
+    this.deviceControls.setBusy(running);
+    this.signalControls.setBusy(running);
+    for (const check of element('channel-list').querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
+      if (check.disabled !== running) check.disabled = running;
+    }
+    const saveButton = element<HTMLButtonElement>('save-capture');
+    const saveDisabled = !this.capture?.store.length || !!this.saveAbort;
+    if (saveButton.disabled !== saveDisabled) saveButton.disabled = saveDisabled;
+    const cancelButton = element<HTMLButtonElement>('cancel');
+    const cancelDisabled = this.state !== 'decoding' && this.state !== 'loading' && !this.saveAbort;
+    if (cancelButton.disabled !== cancelDisabled) cancelButton.disabled = cancelDisabled;
   }
   private updateDecodeSummary(): void {
     const protocol = this.selectedProtocol,
@@ -2695,6 +2954,7 @@ export class AnalyzerApp {
       memoryStatus.textContent = memoryText;
       memoryStatus.title = memoryText;
     }
+    memoryStatus.hidden = false;
     if (!reusable) {
       for (const input of element('channel-list').querySelectorAll<HTMLInputElement>('input[type="checkbox"]')) {
         const tag = input.closest('.channel-chip')?.querySelector('strong')?.textContent ?? '';
@@ -2772,11 +3032,13 @@ export class AnalyzerApp {
     if (this.state !== 'loading' && this.state !== 'decoding') this.setStatus('error', 'device.captureError');
   }
   private refreshLocale(): void {
+    this.channelControlsSignature = '';
     this.populateDecoderSelects();
     this.renderTransferProgress();
     this.updateMemoryUsage();
     this.refreshDecoderUI();
     this.renderProtocolList();
+    this.renderChannelControls();
     this.updateDecodeSummary();
     this.updateCaptureLabels();
     this.renderStatus();
@@ -2812,10 +3074,14 @@ export class AnalyzerApp {
     element('usb-rate-label').textContent = t(key);
   }
   private updateViewport(forceMetrics = false): void {
-    element('waveform').parentElement!.classList.toggle('cursor-mode', this.renderer.cursorMode);
-    element('waveform').style.cursor = this.renderer.cursorMode ? 'crosshair' : '';
-    element('cursor-toggle').classList.toggle('active', this.renderer.cursorMode);
-    element('cursor-toggle').setAttribute('aria-pressed', String(this.renderer.cursorMode));
+    const cursorMode = this.renderer.cursorMode;
+    element('waveform').parentElement!.classList.toggle('cursor-mode', cursorMode);
+    if (cursorMode !== this.lastCursorMode) {
+      this.lastCursorMode = cursorMode;
+      element('waveform').style.cursor = cursorMode ? 'crosshair' : '';
+    }
+    element('cursor-toggle').classList.toggle('active', cursorMode);
+    element('cursor-toggle').setAttribute('aria-pressed', String(cursorMode));
     if (!this.capture) {
       element('cursor-measurement').textContent = t('wave.hint');
       return;
@@ -2845,6 +3111,7 @@ export class AnalyzerApp {
       const renderStatus = element('render-status');
       renderStatus.textContent = t('wave.draw', { ms: padMetric(this.renderer.metrics().p95Ms.toFixed(1), 4) });
       renderStatus.title = renderStatus.textContent;
+      renderStatus.hidden = false;
     }
   }
 }

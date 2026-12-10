@@ -12,6 +12,7 @@ export type WorkerAcquisitionDescription = AcquisitionDescription & {
 export interface DeviceControl {
   readonly descriptor: DeviceDescriptor;
   readonly connected?: boolean;
+  readonly initialization?: unknown;
   onConnectionChange: (() => void) | null;
   restore(): Promise<boolean>;
   connect(): Promise<void>;

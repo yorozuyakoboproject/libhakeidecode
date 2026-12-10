@@ -6,6 +6,7 @@ import type { DecodeEdgePart } from './protocol.js';
 import type { AcquisitionResult } from './capture.js';
 import type { WorkspaceSettings } from './workspace.js';
 import type { AnalogSettings } from './analog-settings.js';
+import { acquireRollingViewWorker, releaseRollingViewWorker } from './worker-pool.js';
 
 export interface StoreAnalogMetadata {
   readonly timing?: import('../libhakei/device.js').AnalogTiming;
@@ -91,6 +92,8 @@ export type StoreResponse =
       availableEnd: bigint;
       bins: number;
       views: readonly PreparedChannelView[];
+      ringLength?: bigint;
+      sampleOffset?: bigint;
     }
   | { type: 'prepared-analog'; id: number; view: PreparedAnalogView; availableEnd: bigint }
   | { type: 'pack-range-result'; id: number; data: Uint8Array }
@@ -176,6 +179,7 @@ type StoreQueryRequest = Extract<
 type DigitalPrepared = { view: ColumnView; availableEnd: bigint; edges: bigint[] | null; revision: number };
 const keyFor = (channel: number, start: bigint, end: bigint, bins: number): string =>
   `${channel}:${start}:${end}:${bins}`;
+let nextRollingViewSessionId = 0;
 
 function copyMetadata(metadata: StoreMetadata): StoreMetadata {
   return {
@@ -215,6 +219,9 @@ export class WorkerCaptureStore implements SampleStore {
   private readonly pendingViews = new Map<string, Promise<void>>();
   private readonly analogs: WorkerAnalogStore[] = [];
   private ringViewWorker: Worker | null = null;
+  private ringViewSessionId = 0;
+  private ringViewHealthy = true;
+  private ringActive = false;
   private disposed = false;
   private failure: Error | null = null;
 
@@ -225,6 +232,7 @@ export class WorkerCaptureStore implements SampleStore {
     ringViewPort?: MessagePort,
     private readonly subscribeRing?: (port: MessagePort) => void,
     private readonly onDispose?: () => void,
+    private readonly disposeWorker?: () => void,
   ) {
     this.state = { metadata: copyMetadata(metadata), revision: 0 };
     this.channelCount = metadata.channelCount;
@@ -233,16 +241,23 @@ export class WorkerCaptureStore implements SampleStore {
     port.onmessage = ({ data }: MessageEvent<StoreResponse>) => this.receive(data);
     port.start();
     if (ringViewPort) {
-      const viewWorker = new Worker(new URL('./rolling-view-worker.js', import.meta.url), { type: 'module' });
+      this.ringActive = true;
+      const sessionId = ++nextRollingViewSessionId;
+      this.ringViewSessionId = sessionId;
+      const viewWorker = acquireRollingViewWorker();
       this.ringViewWorker = viewWorker;
-      viewWorker.onmessage = ({ data }: MessageEvent<StoreResponse>) => this.receiveView(data);
+      viewWorker.onmessage = ({ data }: MessageEvent<StoreResponse & { sessionId?: number }>) => {
+        if (data.sessionId !== undefined && data.sessionId !== this.ringViewSessionId) return;
+        this.receiveView(data);
+      };
       viewWorker.onerror = (event) => {
         event.preventDefault();
+        this.ringViewHealthy = false;
         const error = new Error(event.message || 'Rolling viewport Worker failed');
         for (const item of this.viewPending.values()) item.reject(error);
         this.viewPending.clear();
       };
-      viewWorker.postMessage({ type: 'init', port: ringViewPort }, [ringViewPort]);
+      viewWorker.postMessage({ type: 'init', sessionId, port: ringViewPort }, [ringViewPort]);
     }
   }
 
@@ -256,6 +271,7 @@ export class WorkerCaptureStore implements SampleStore {
     ringViewPort?: MessagePort,
     subscribeRing?: (port: MessagePort) => void,
     onDispose?: () => void,
+    disposeWorker?: () => void,
   ): WorkerCaptureStore {
     return new WorkerCaptureStore(
       worker,
@@ -264,6 +280,7 @@ export class WorkerCaptureStore implements SampleStore {
       ringViewPort,
       subscribeRing,
       onDispose,
+      disposeWorker,
     );
   }
 
@@ -287,6 +304,9 @@ export class WorkerCaptureStore implements SampleStore {
   }
   get hasSharedRing(): boolean {
     return !!this.subscribeRing && !this.disposed;
+  }
+  setRingLive(live: boolean): void {
+    this.ringActive = live;
   }
   connectRingConsumer(port: MessagePort): void {
     if (!this.subscribeRing || this.disposed) throw new Error('Rolling ring consumer is unavailable');
@@ -329,18 +349,23 @@ export class WorkerCaptureStore implements SampleStore {
     );
     if (!unique.length || end <= start) return;
     const revision = this.state.revision,
-      length = this.length;
-    const missing = unique.filter((channel) => {
-      const cached = this.views.get(keyFor(channel, start, end, bins));
-      return (
-        !cached ||
-        (this.state.metadata.sampleOffset !== undefined && cached.revision !== revision) ||
-        cached.availableEnd < (end < length ? end : length) ||
-        (includeEdges && cached.edges === null)
-      );
-    });
+      length = this.length,
+      liveRing = this.ringActive && !!this.ringViewWorker;
+    const missing = liveRing
+      ? unique
+      : unique.filter((channel) => {
+          const cached = this.views.get(keyFor(channel, start, end, bins));
+          return (
+            !cached ||
+            (this.state.metadata.sampleOffset !== undefined && cached.revision !== revision) ||
+            cached.availableEnd < (end < length ? end : length) ||
+            (includeEdges && cached.edges === null)
+          );
+        });
     if (!missing.length) return;
-    const pendingKey = `${start}:${end}:${bins}:${includeEdges ? 1 : 0}:${revision}:${missing.join(',')}`;
+    const pendingKey = liveRing
+      ? `live:${start}:${end}:${bins}:${includeEdges ? 1 : 0}:${missing.join(',')}`
+      : `${start}:${end}:${bins}:${includeEdges ? 1 : 0}:${revision}:${missing.join(',')}`;
     const existing = this.pendingViews.get(pendingKey);
     if (existing) return existing;
     const req: Extract<StoreRequest, { type: 'prepare-digital' }> = {
@@ -354,9 +379,22 @@ export class WorkerCaptureStore implements SampleStore {
     };
     const task = (this.ringViewWorker ? this.requestRingView(req) : this.request(req)).then((response) => {
       if (response.type !== 'prepared-digital') throw new Error('Invalid prepared waveform response');
+      if (response.ringLength !== undefined && response.sampleOffset !== undefined) {
+        if (
+          response.ringLength !== this.state.metadata.length ||
+          response.sampleOffset !== this.state.metadata.sampleOffset
+        ) {
+          this.state.metadata = {
+            ...this.state.metadata,
+            length: response.ringLength,
+            sampleOffset: response.sampleOffset,
+          };
+          this.state.revision++;
+        }
+      }
       for (const result of response.views) {
         this.views.set(keyFor(result.channel, start, end, bins), {
-          revision,
+          revision: this.state.revision,
           availableEnd: response.availableEnd,
           view: {
             channel: result.channel,
@@ -502,10 +540,15 @@ export class WorkerCaptureStore implements SampleStore {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.ringActive = false;
     this.port.close();
-    this.ringViewWorker?.terminate();
-    this.ringViewWorker = null;
-    this.worker.terminate();
+    if (this.ringViewWorker) {
+      if (this.ringViewHealthy) releaseRollingViewWorker(this.ringViewWorker);
+      else this.ringViewWorker.terminate();
+      this.ringViewWorker = null;
+    }
+    if (this.disposeWorker) this.disposeWorker();
+    else this.worker.terminate();
     this.onDispose?.();
     const error = new DOMException('Capture storage disposed', 'AbortError');
     for (const item of this.pending.values()) item.reject(error);

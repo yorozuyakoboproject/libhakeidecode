@@ -203,7 +203,16 @@ export interface DecodeFinishRequest {
   type: 'decode-finish';
   length?: bigint;
 }
+export interface DecodeWarmupRequest {
+  type: 'decode-warmup';
+  decoders: readonly DecoderId[];
+}
+export interface DecodeResetRequest {
+  type: 'decode-reset';
+}
 export type DecodeStreamRequest =
+  | DecodeWarmupRequest
+  | DecodeResetRequest
   | DecodeStartRequest
   | DecodeGraphStartRequest
   | DecodeSharedStartRequest

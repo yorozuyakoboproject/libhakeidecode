@@ -17,12 +17,19 @@ import type {
   WorkerAcquisitionDescription,
 } from './device-protocol.js';
 
+import { resetDriverInPool } from './worker-pool.js';
+
+function configurationKey(configuration: DeviceConfiguration): string {
+  return JSON.stringify(configuration, (_key, value: unknown) => (typeof value === 'bigint' ? `${value}n` : value));
+}
+
 type Result = Extract<DeviceResponse, { type: 'result' }>;
 export class DeviceClient implements DeviceControl {
   onConnectionChange: (() => void) | null = null;
   private state: DeviceState;
   private worker: Worker | null = null;
   private sequence = 0;
+  private preparedCache: { key: string; description: WorkerAcquisitionDescription } | null = null;
   private readonly pending = new Map<
     number,
     {
@@ -40,6 +47,9 @@ export class DeviceClient implements DeviceControl {
   }
   get connected(): boolean | undefined {
     return this.state.connected;
+  }
+  get initialization(): unknown {
+    return this.state.initialization;
   }
   private get preferenceKey(): string {
     return 'hakei.driver.' + this.descriptor.id;
@@ -59,9 +69,12 @@ export class DeviceClient implements DeviceControl {
     await this.request({ type: 'connect', initialization });
   }
   async disconnect(): Promise<void> {
+    this.preparedCache = null;
+    resetDriverInPool(this.descriptor.id);
     await this.request({ type: 'disconnect' });
   }
   async setTransport(mode?: string, port?: number): Promise<void> {
+    this.preparedCache = null;
     await this.request({ type: 'transport', mode, ...(port === undefined ? {} : { port }) });
   }
   private get isLocalDemo(): boolean {
@@ -87,6 +100,10 @@ export class DeviceClient implements DeviceControl {
     if (this.isLocalDemo) return resolveDeviceConfiguration(this.localDemoDevice(), configuration);
     const result = await this.request({ type: 'configure', configuration });
     if (!result.settings) throw new Error('Device Worker returned no configuration');
+    this.preparedCache =
+      result.description && !this.descriptor.transport && this.connected === true
+        ? { key: configurationKey(result.settings.configuration), description: result.description }
+        : null;
     return result.settings;
   }
   async prepare(configuration: DeviceConfiguration): Promise<WorkerAcquisitionDescription> {
@@ -95,6 +112,14 @@ export class DeviceClient implements DeviceControl {
       validateDeviceConfiguration(device, configuration);
       const acquisition = device.getAcquisitionDescription(configuration);
       return { ...acquisition, worker: { driverId: this.descriptor.id, initialization: undefined } };
+    }
+    if (
+      this.preparedCache &&
+      !this.descriptor.transport &&
+      this.connected === true &&
+      this.preparedCache.key === configurationKey(configuration)
+    ) {
+      return this.preparedCache.description;
     }
     const result = await this.request({ type: 'prepare', configuration });
     if (!result.description) throw new Error('Device Worker returned no acquisition description');
@@ -110,6 +135,10 @@ export class DeviceClient implements DeviceControl {
     this.pending.clear();
   }
   private update(state: DeviceState, notify = true): void {
+    if (state.connected !== this.state.connected) {
+      this.preparedCache = null;
+      if (state.connected === false) resetDriverInPool(this.descriptor.id);
+    }
     this.state = state;
     try {
       if (state.initialization !== undefined)
@@ -118,6 +147,7 @@ export class DeviceClient implements DeviceControl {
     if (notify) this.onConnectionChange?.();
   }
   private fail(error: Error): void {
+    this.preparedCache = null;
     this.worker?.terminate();
     this.worker = null;
     for (const item of this.pending.values()) {
@@ -153,8 +183,9 @@ export class DeviceClient implements DeviceControl {
     }
     const worker = this.worker,
       requestId = ++this.sequence;
+    const timeoutMs = command.type === 'restore' || command.type === 'connect' ? 30_000 : 15_000;
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.fail(new Error('Device Worker did not respond')), 15_000);
+      const timer = setTimeout(() => this.fail(new Error('Device Worker did not respond')), timeoutMs);
       this.pending.set(requestId, { type: command.type, resolve, reject, timer });
       try {
         worker.postMessage({ ...command, requestId, driverId: this.descriptor.id } satisfies DeviceRequest);

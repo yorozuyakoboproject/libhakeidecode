@@ -60,6 +60,8 @@ export class KernelRuntime {
   private readonly listeners = new Set<() => void>();
   private readonly hostServices = new Set<string>([HOST_SERVICE_NAME]);
   private readonly hostContracts: Record<string, number> = { [HOST_SERVICE_NAME]: 1 };
+  private readonly pluginChannel =
+    typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel('hakei-plugins') : null;
   private queue: Promise<void> = Promise.resolve();
   readonly recoveryMode: boolean;
   readonly host: HostService;
@@ -122,6 +124,9 @@ export class KernelRuntime {
   }
 
   private notify(): void {
+    try {
+      this.pluginChannel?.postMessage({ type: 'plugins-changed' });
+    } catch {}
     for (const listener of this.listeners) {
       try {
         listener();

@@ -175,7 +175,8 @@ export class SignalControls {
   private defaultName(signal: DemoSignal): string {
     return signal.kind === 'encoder' ? decoderName(signal.decoder) : t('signal.analog');
   }
-  setBusy(busy: boolean): void {
+  setBusy(busy: boolean, force = false): void {
+    if (!force && this.busy === busy) return;
     this.busy = busy;
     for (const control of this.section!.querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement>(
       'button, input, select',
@@ -316,7 +317,7 @@ export class SignalControls {
     const editor = document.getElementById('signal-editor') as HTMLElement;
     editor.hidden = !this.selected;
     if (this.selected) this.renderEditor(this.selected);
-    this.setBusy(this.busy);
+    this.setBusy(this.busy, true);
     this.setError(this.validate() ?? '');
   }
   private renderEditor(signal: DemoSignal): void {
@@ -427,7 +428,7 @@ export class SignalControls {
       label.append(caption, control);
       options.append(label);
     }
-    this.setBusy(this.busy);
+    this.setBusy(this.busy, true);
   }
   private renderAnalog(signal: DemoAnalogSignal): void {
     const pattern = select(this.section!, 'signal-pattern');
@@ -456,7 +457,7 @@ export class SignalControls {
     input(this.section!, 'signal-amplitude').value = String(signal.amplitude);
     input(this.section!, 'signal-offset').value = String(signal.offset);
     input(this.section!, 'signal-seed').value = String(signal.seed);
-    this.setBusy(this.busy);
+    this.setBusy(this.busy, true);
   }
   private usedChannels(exceptId: string, kind: 'logic' | 'analog'): Set<number> {
     const values = new Set<number>();

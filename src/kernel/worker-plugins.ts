@@ -76,6 +76,23 @@ interface LoadedWorkerPlugin {
 
 const store = new PluginPackageStore();
 const loadedByPackage = new Map<string, LoadedWorkerPlugin>();
+const syncedTargets = new Map<string, Promise<void>>();
+let pluginEpoch = 0;
+
+if (typeof BroadcastChannel !== 'undefined') {
+  try {
+    const channel = new BroadcastChannel('hakei-plugins');
+    channel.onmessage = () => {
+      pluginEpoch++;
+      syncedTargets.clear();
+    };
+  } catch {}
+}
+
+export function invalidateWorkerPluginCache(): void {
+  pluginEpoch++;
+  syncedTargets.clear();
+}
 
 function isValidDecoderWorker(value: unknown): value is DecoderWorkerDefinition {
   if (!value || typeof value !== 'object') return false;
@@ -153,6 +170,7 @@ async function loadWorkerPackage(pkg: InstalledPackageRecord): Promise<LoadedWor
 async function syncKind(kind: Extract<PluginKind, 'decoder' | 'driver'>, targetId: string): Promise<void> {
   const directId = `${kind}.${targetId}`;
   const otherPrefix = kind === 'decoder' ? 'driver.' : 'decoder.';
+  const samePrefix = `${kind}.`;
   const builtinPromise =
     kind === 'decoder' ? ensureBuiltinDecoderWorker(targetId) : ensureBuiltinDriverWorker(targetId);
   const [{ pkg: directPkg, state: directState, packageIds }, builtin] = await Promise.all([
@@ -169,7 +187,9 @@ async function syncKind(kind: Extract<PluginKind, 'decoder' | 'driver'>, targetI
   }
   if (directState?.enabled === false) throw new Error(`Plugin is disabled: ${directId}`);
 
-  const candidateIds = packageIds.filter((pkgId) => pkgId !== directId && !pkgId.startsWith(otherPrefix));
+  const candidateIds = packageIds.filter(
+    (pkgId) => pkgId !== directId && !pkgId.startsWith(otherPrefix) && (!builtin || !pkgId.startsWith(samePrefix)),
+  );
   if (!candidateIds.length) {
     const presentIds = new Set(packageIds);
     for (const [pkgId, loaded] of [...loadedByPackage]) {
@@ -199,10 +219,23 @@ async function syncKind(kind: Extract<PluginKind, 'decoder' | 'driver'>, targetI
   if (!isEnabled(directId)) throw new Error(`Plugin is disabled: ${directId}`);
 }
 
+function cachedSyncKind(kind: Extract<PluginKind, 'decoder' | 'driver'>, targetId: string): Promise<void> {
+  const key = `${kind}:${targetId}`;
+  const existing = syncedTargets.get(key);
+  if (existing) return existing;
+  const epoch = pluginEpoch;
+  const task = syncKind(kind, targetId).catch((error) => {
+    if (syncedTargets.get(key) === task) syncedTargets.delete(key);
+    throw error;
+  });
+  if (epoch === pluginEpoch) syncedTargets.set(key, task);
+  return task;
+}
+
 export function ensureWorkerDecoder(id: string): Promise<void> {
-  return syncKind('decoder', id);
+  return cachedSyncKind('decoder', id);
 }
 
 export function ensureWorkerDriver(id: string): Promise<void> {
-  return syncKind('driver', id);
+  return cachedSyncKind('driver', id);
 }

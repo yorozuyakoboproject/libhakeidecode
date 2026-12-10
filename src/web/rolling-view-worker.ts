@@ -2,10 +2,13 @@ import type { DigitalViewRequest, DigitalViewResult } from './digital-view.js';
 import type { PreparedChannelView } from './worker-store.js';
 import { SHARED_RING_GROUP_SAMPLES, SharedRingReader, type SharedRingInit, type SlabView } from './shared-ring.js';
 
-type RollingViewRequest = { readonly type: 'init'; readonly port: MessagePort } | DigitalViewRequest;
+type RollingViewRequest =
+  | { readonly type: 'init'; readonly sessionId?: number; readonly port: MessagePort }
+  | { readonly type: 'reset' }
+  | DigitalViewRequest;
 type RollingViewResponse =
-  | DigitalViewResult
-  | { readonly type: 'error'; readonly id?: number; readonly message: string };
+  | (DigitalViewResult & { readonly sessionId?: number })
+  | { readonly type: 'error'; readonly sessionId?: number; readonly id?: number; readonly message: string };
 
 type Scope = {
   onmessage: ((event: MessageEvent<RollingViewRequest>) => void) | null;
@@ -26,6 +29,7 @@ interface SlabSummary {
 }
 
 let reader: SharedRingReader | null = null;
+let currentSessionId: number | undefined;
 const summaries = new Map<number, SlabSummary>();
 let summarizedTo = 0n;
 
@@ -517,6 +521,8 @@ function buildView(ring: SharedRingReader, init: SharedRingInit, request: Digita
           availableEnd,
           bins,
           views: finalViews,
+          ringLength: windowLength,
+          sampleOffset: windowStart,
         };
       }
       if (attempt === 0) continue;
@@ -530,6 +536,8 @@ function buildView(ring: SharedRingReader, init: SharedRingInit, request: Digita
       availableEnd,
       bins,
       views,
+      ringLength: windowLength,
+      sampleOffset: windowStart,
     };
   }
 
@@ -557,11 +565,12 @@ async function answer(request: DigitalViewRequest): Promise<void> {
     await Promise.race([
       ring.waitReady(),
       new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, 80);
+        timer = setTimeout(resolve, 16);
       }),
     ]);
     if (timer !== undefined) clearTimeout(timer);
   }
+  const sid = currentSessionId;
   const init = ring?.init;
   if (!ring || !init) {
     const start = request.startSample < 0n ? 0n : request.startSample;
@@ -578,6 +587,7 @@ async function answer(request: DigitalViewRequest): Promise<void> {
     scope.postMessage(
       {
         type: 'prepared-digital',
+        ...(sid !== undefined ? { sessionId: sid } : {}),
         id: request.id,
         startSample: start,
         endSample: end,
@@ -600,20 +610,31 @@ async function answer(request: DigitalViewRequest): Promise<void> {
       ...(view.points ? [view.points.buffer] : []),
     );
   }
-  scope.postMessage(result, transfer);
+  scope.postMessage({ ...result, ...(sid !== undefined ? { sessionId: sid } : {}) }, transfer);
 }
 
 scope.onmessage = ({ data }) => {
+  if (data.type === 'reset') {
+    reader?.close();
+    reader = null;
+    currentSessionId = undefined;
+    summaries.clear();
+    summarizedTo = 0n;
+    return;
+  }
   if (data.type === 'init') {
     reader?.close();
+    currentSessionId = data.sessionId;
     summaries.clear();
     summarizedTo = 0n;
     reader = new SharedRingReader(data.port);
     return;
   }
+  const sid = currentSessionId;
   void answer(data).catch((error) => {
     scope.postMessage({
       type: 'error',
+      ...(sid !== undefined ? { sessionId: sid } : {}),
       ...(data.type === 'prepare-digital' ? { id: data.id } : {}),
       message: error instanceof Error ? error.message : String(error),
     });

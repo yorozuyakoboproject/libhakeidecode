@@ -264,6 +264,45 @@ select {
 .button.primary:hover {
   background: var(--accent-hover);
 }
+.button.primary.is-running {
+  background: #c93b4b;
+  color: #ffffff;
+  border-color: #c93b4b;
+}
+.button.primary.is-running:hover:not(:disabled) {
+  background: #db4b5b;
+  border-color: #db4b5b;
+}
+.segmented-control {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 6px;
+  border: 1px solid var(--border-control);
+  background: var(--surface-input);
+}
+.segmented-option {
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  white-space: nowrap;
+  transition:
+    background 0.12s,
+    color 0.12s;
+}
+.segmented-option:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.segmented-option.active {
+  background: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 650;
+}
 .button.subtle {
   background: transparent;
 }
@@ -378,18 +417,28 @@ select {
 .channel-chip {
   display: flex;
   align-items: center;
-  gap: 6px;
   background: var(--surface-chip);
   border: 1px solid var(--border-control);
   border-radius: 5px;
-  padding: 7px;
   color: var(--text-secondary);
   font-size: 11px;
-  cursor: pointer;
   overflow: hidden;
+  transition: border-color 0.12s;
+}
+.channel-chip:hover {
+  border-color: var(--border-hover);
 }
 .channel-chip:has(input[type='checkbox']:not(:checked)) {
   opacity: 0.5;
+}
+.channel-chip-main {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+  padding: 7px;
+  cursor: pointer;
 }
 .channel-chip input[type='checkbox'] {
   flex: none;
@@ -397,6 +446,7 @@ select {
   height: 12px;
   margin: 0;
   accent-color: var(--channel-color);
+  cursor: pointer;
 }
 .channel-chip strong {
   flex: none;
@@ -414,11 +464,23 @@ select {
 }
 .channel-settings {
   flex: none;
-  padding: 0;
+  align-self: stretch;
+  padding: 0 7px;
   border: 0;
+  border-left: 1px solid transparent;
   color: var(--muted);
   background: transparent;
   cursor: pointer;
+  transition:
+    color 0.12s,
+    background 0.12s,
+    border-color 0.12s;
+}
+.channel-settings:hover,
+.channel-settings:focus-visible {
+  color: var(--text);
+  background: var(--surface-hover);
+  border-left-color: var(--border-control);
 }
 .channel-settings-dialog {
   width: min(470px, calc(100vw - 32px));
@@ -565,6 +627,7 @@ h1 {
   white-space: nowrap;
 }
 .wave-panel {
+  position: relative;
   border: 1px solid var(--border);
   border-radius: 8px;
   overflow: hidden;
@@ -577,6 +640,86 @@ h1 {
   transition:
     border-color 0.12s,
     box-shadow 0.12s;
+}
+.wave-panel.is-acquiring {
+  border-color: var(--accent);
+}
+.acquiring-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 6;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+  transition: opacity 0.15s;
+}
+.acquiring-bar::before {
+  content: '';
+  display: block;
+  width: 38%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  transform: translateX(-100%);
+}
+.wave-panel.is-acquiring .acquiring-bar {
+  opacity: 1;
+}
+.wave-panel.is-acquiring .acquiring-bar::before {
+  animation: acquiring-sweep 1.15s linear infinite;
+}
+@keyframes acquiring-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(320%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wave-panel.is-acquiring .acquiring-bar::before {
+    width: 100%;
+    transform: none;
+    animation: none;
+    background: var(--accent);
+  }
+}
+.wave-tooltip {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 5;
+  pointer-events: none;
+  max-width: 300px;
+  padding: 6px 9px;
+  border: 1px solid var(--border-hover);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 8px 22px var(--shadow);
+  font-size: 11px;
+  line-height: 1.45;
+  will-change: transform;
+}
+.wave-tooltip strong {
+  display: block;
+  font-size: 10.5px;
+  color: var(--muted);
+  margin-bottom: 2px;
+}
+.wave-tooltip-text {
+  font-family: Consolas, 'SFMono-Regular', monospace;
+  color: var(--text);
+  word-break: break-word;
+}
+.wave-tooltip small {
+  display: block;
+  margin-top: 3px;
+  font-family: Consolas, 'SFMono-Regular', monospace;
+  font-size: 10px;
+  color: var(--text-hint);
 }
 .wave-panel.dragover {
   border-color: var(--accent);
@@ -609,7 +752,8 @@ h1 {
 }
 .wave-scroll {
   flex: 1;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-width: thin;
   min-height: 130px;
   overscroll-behavior: none;

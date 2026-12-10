@@ -15,6 +15,7 @@ import { decoderDefinition } from '../decoders/index.js';
 import type { DecodeGraphNode } from '../decoders/definition.js';
 import type { OptionValue } from '../libhakeidecode/index.js';
 import { t, UIError } from './i18n.js';
+import { acquireDecodeWorker, releaseDecodeWorker } from './worker-pool.js';
 export type DecodeResult = Extract<DecodeMessage, { type: 'done' }>;
 export type DecodeGraphResult = DecodeGraphInstanceResult;
 const DECODE_EDGE_WINDOW_LIMIT = 100_000;
@@ -62,6 +63,8 @@ export interface LiveDecodeGraphSession {
 }
 export class DecodeClient {
   private worker: Worker | null = null;
+  private workerBusy = false;
+  private workerHealthy = true;
   private reject: ((error: Error) => void) | null = null;
   private acknowledge: (() => void) | null = null;
   private generation = 0;
@@ -89,8 +92,16 @@ export class DecodeClient {
     this.releaseReader();
     this.acknowledge?.();
     this.acknowledge = null;
-    this.worker?.terminate();
+    const worker = this.worker;
     this.worker = null;
+    const busy = this.workerBusy || this.pendingQueries.size > 0;
+    const healthy = this.workerHealthy;
+    this.workerBusy = false;
+    this.workerHealthy = true;
+    if (worker) {
+      if (!busy && healthy) releaseDecodeWorker(worker);
+      else worker.terminate();
+    }
     const reject = this.reject;
     this.reject = null;
     reject?.(new DOMException(t('error.cancelled'), 'AbortError'));
@@ -233,8 +244,10 @@ export class DecodeClient {
     if (rolling && workerStore) this.liveOffset = () => workerStore.metadata.sampleOffset ?? 0n;
     const channelIndexes = mappedChannels(decoder, mapping),
       edgeInput = decoderDefinition(decoder).ui.edgeInput;
-    const worker = new Worker(new URL('./decode-worker.js', import.meta.url), { type: 'module' });
+    const worker = acquireDecodeWorker();
     this.worker = worker;
+    this.workerBusy = true;
+    this.workerHealthy = true;
     let failure: Error | null = null,
       finishPosted = false,
       settled = false;
@@ -249,6 +262,8 @@ export class DecodeClient {
       if (this.worker === worker) {
         this.releaseReader();
         this.worker = null;
+        this.workerBusy = false;
+        this.workerHealthy = false;
         this.reject = null;
         this.acknowledge = null;
       }
@@ -277,6 +292,7 @@ export class DecodeClient {
         if (settled) return;
         this.releaseReader();
         settled = true;
+        this.workerBusy = false;
         this.acknowledge?.();
         this.acknowledge = null;
         if (this.worker === worker) this.reject = null;
@@ -380,8 +396,10 @@ export class DecodeClient {
     if (rolling && workerStore) this.liveOffset = () => workerStore.metadata.sampleOffset ?? 0n;
     const channels = graphChannels(mapping),
       edgeInput = graphEdgeInput(nodes, channels);
-    const worker = new Worker(new URL('./decode-worker.js', import.meta.url), { type: 'module' });
+    const worker = acquireDecodeWorker();
     this.worker = worker;
+    this.workerBusy = true;
+    this.workerHealthy = true;
     let failure: Error | null = null,
       finishPosted = false,
       settled = false;
@@ -396,6 +414,8 @@ export class DecodeClient {
       if (this.worker === worker) {
         this.releaseReader();
         this.worker = null;
+        this.workerBusy = false;
+        this.workerHealthy = false;
         this.reject = null;
         this.acknowledge = null;
       }
@@ -423,6 +443,7 @@ export class DecodeClient {
         if (settled) return;
         this.releaseReader();
         settled = true;
+        this.workerBusy = false;
         this.acknowledge?.();
         this.acknowledge = null;
         if (this.worker === worker) this.reject = null;
@@ -539,16 +560,18 @@ export class DecodeClient {
           const channels = graphChannels(mapping),
             edgeInput = graphEdgeInput(nodes, channels);
           if (generation !== this.generation) return;
-          const worker = (activeWorker = new Worker(new URL('./decode-worker.js', import.meta.url), {
-            type: 'module',
-          }));
+          const worker = (activeWorker = acquireDecodeWorker());
           this.worker = worker;
+          this.workerBusy = true;
+          this.workerHealthy = true;
           this.reject = reject;
           const cleanup = (): void => {
             worker.terminate();
             if (this.worker === worker) {
               this.releaseReader();
               this.worker = null;
+              this.workerBusy = false;
+              this.workerHealthy = false;
               this.reject = null;
             }
           };
@@ -561,6 +584,7 @@ export class DecodeClient {
             } else if (event.data.type === 'decode-progress') onProgress?.(event.data);
             else if (event.data.type === 'graph-done') {
               this.releaseReader();
+              this.workerBusy = false;
               this.acknowledge?.();
               this.acknowledge = null;
               if (this.worker === worker) this.reject = null;
@@ -687,16 +711,18 @@ export class DecodeClient {
           const channelIndexes = mappedChannels(decoder, mapping),
             edgeInput = decoderDefinition(decoder).ui.edgeInput;
           if (generation !== this.generation) return;
-          const worker = (activeWorker = new Worker(new URL('./decode-worker.js', import.meta.url), {
-            type: 'module',
-          }));
+          const worker = (activeWorker = acquireDecodeWorker());
           this.worker = worker;
+          this.workerBusy = true;
+          this.workerHealthy = true;
           this.reject = reject;
           const cleanup = (): void => {
             worker.terminate();
             if (this.worker === worker) {
               this.releaseReader();
               this.worker = null;
+              this.workerBusy = false;
+              this.workerHealthy = false;
               this.reject = null;
             }
           };
@@ -715,6 +741,7 @@ export class DecodeClient {
               );
             else if (event.data.type === 'done') {
               this.releaseReader();
+              this.workerBusy = false;
               this.acknowledge?.();
               this.acknowledge = null;
               if (this.worker === worker) this.reject = null;

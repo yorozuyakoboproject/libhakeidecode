@@ -14,6 +14,9 @@ import { DEFAULT_SHARED_CHUNK_BYTES } from './shared-chunks.js';
 import { DEFAULT_CAPTURE_BUDGET_BYTES, type BudgetSnapshot } from './memory.js';
 import { channelWidthForProbes } from './data/channel-count.js';
 import { WorkerCaptureStore } from './worker-store.js';
+import { acquireAcquisitionWorker, releaseAcquisitionWorker } from './worker-pool.js';
+
+let nextSessionId = 0;
 
 export interface LocalCaptureResult {
   length: bigint;
@@ -25,6 +28,11 @@ export interface LocalCaptureResult {
 
 export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChunk> {
   private readonly worker: Worker;
+  private readonly sessionId: number;
+  private readonly driverId: string;
+  private readonly initialization?: unknown;
+  private workerReleased = false;
+  private workerHealthy = true;
   private readonly queue: Extract<AcquisitionResponse, { type: 'chunk' }>[] = [];
   private borrowed: ArrayBuffer | null = null;
   private wake: (() => void) | null = null;
@@ -67,6 +75,9 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
     storeCapture = false,
     mode: CaptureMode = 'single',
   ) {
+    this.sessionId = ++nextSessionId;
+    this.driverId = description.worker.driverId;
+    this.initialization = description.worker.initialization;
     this.completion = new Promise<void>((resolve) => {
       this.completionResolve = resolve;
     });
@@ -86,7 +97,7 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
       (description.layout === 'packed-logic' || description.layout === 'multi-rate');
     if (this.shared && typeof SharedArrayBuffer === 'undefined')
       throw new Error('Packed capture requires cross-origin isolation (COOP same-origin and COEP require-corp)');
-    this.worker = new Worker(new URL('./acquisition-worker.js', import.meta.url), { type: 'module' });
+    this.worker = acquireAcquisitionWorker();
     let storePort: MessagePort | undefined;
     let ringViewPort: MessagePort | undefined;
     if (storeCapture) {
@@ -111,7 +122,11 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
         analogNames,
         clientRingViewPort,
         useSharedRing
-          ? (port) => this.worker.postMessage({ type: 'subscribe-ring', port } satisfies AcquisitionRequest, [port])
+          ? (port) =>
+              this.worker.postMessage(
+                { type: 'subscribe-ring', sessionId: this.sessionId, port } satisfies AcquisitionRequest,
+                [port],
+              )
           : undefined,
         () => {
           this.finished = true;
@@ -121,9 +136,25 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
           this.wake?.();
           this.wake = null;
         },
+        () => {
+          if (this.workerReleased) return;
+          this.workerReleased = true;
+          if (this.closed && this.workerHealthy) {
+            try {
+              this.worker.postMessage({
+                type: 'release-store',
+                sessionId: this.sessionId,
+              } satisfies AcquisitionRequest);
+              releaseAcquisitionWorker(this.worker, this.driverId, this.initialization);
+              return;
+            } catch {}
+          }
+          this.worker.terminate();
+        },
       );
     }
     this.worker.onmessage = ({ data }: MessageEvent<AcquisitionResponse>) => {
+      if (data.sessionId !== undefined && data.sessionId !== this.sessionId) return;
       if ('driverDiagnostics' in data && data.driverDiagnostics) this.driverSnapshot = data.driverDiagnostics;
       if (data.type === 'transfer-progress') {
         this.onTransferProgress?.(data.progress);
@@ -169,6 +200,7 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
     };
     this.worker.onerror = (event) => {
       event.preventDefault();
+      this.workerHealthy = false;
       this.error = new Error(event.message);
       this.closed = true;
       this.closeWake?.();
@@ -177,6 +209,7 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
       this.wake = null;
     };
     this.worker.onmessageerror = () => {
+      this.workerHealthy = false;
       this.error = new Error('Acquisition message could not be read');
       this.stop();
       this.wake?.();
@@ -189,6 +222,7 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
       this.worker.postMessage(
         {
           type: 'start',
+          sessionId: this.sessionId,
           ...description.worker,
           configuration,
           mode,
@@ -207,8 +241,12 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
         transfer,
       );
     } catch (error) {
+      this.workerHealthy = false;
       this.captureStore?.dispose();
-      this.worker.terminate();
+      if (!this.workerReleased) {
+        this.workerReleased = true;
+        this.worker.terminate();
+      }
       throw error;
     }
     signal?.addEventListener('abort', this.abort, { once: true });
@@ -257,17 +295,23 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
   connectConsumer(port: MessagePort): void {
     if (!this.shared) throw new Error('This acquisition source does not publish shared raw chunks');
     if (this.closed || this.finished) throw new Error('Acquisition source is closed');
-    this.worker.postMessage({ type: 'subscribe', port } satisfies AcquisitionRequest, [port]);
+    this.worker.postMessage({ type: 'subscribe', sessionId: this.sessionId, port } satisfies AcquisitionRequest, [
+      port,
+    ]);
   }
   private stop(): void {
-    if (!this.closed && !this.finished) this.worker.postMessage({ type: 'stop' } satisfies AcquisitionRequest);
+    if (!this.closed && !this.finished && !this.workerReleased)
+      this.worker.postMessage({ type: 'stop', sessionId: this.sessionId } satisfies AcquisitionRequest);
   }
   [Symbol.asyncIterator](): AsyncIterableIterator<AcquisitionChunk> {
     return this;
   }
   async next(): Promise<IteratorResult<AcquisitionChunk>> {
-    if (this.borrowed && !this.closed) {
-      this.worker.postMessage({ type: 'recycle', buffer: this.borrowed } satisfies AcquisitionRequest, [this.borrowed]);
+    if (this.borrowed && !this.closed && !this.workerReleased) {
+      this.worker.postMessage(
+        { type: 'recycle', sessionId: this.sessionId, buffer: this.borrowed } satisfies AcquisitionRequest,
+        [this.borrowed],
+      );
       this.borrowed = null;
     }
     while (!this.queue.length && !this.finished && !this.error)
@@ -288,9 +332,13 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
   private async close(): Promise<IteratorResult<AcquisitionChunk>> {
     this.signal?.removeEventListener('abort', this.abort);
     this.stop();
+    let timedOut = false;
     if (!this.closed)
       await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 3_000);
+        const timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, 3_000);
         this.closeWake = () => {
           clearTimeout(timer);
           resolve();
@@ -298,8 +346,19 @@ export class WorkerSampleSource implements AsyncIterableIterator<AcquisitionChun
         if (this.closed) this.closeWake();
       });
     this.finished = true;
-    this.worker.terminate();
+    const reusable = this.closed && !timedOut && this.workerHealthy;
     this.closed = true;
+    if (!this.workerReleased) {
+      this.workerReleased = true;
+      if (reusable) {
+        try {
+          this.worker.postMessage({ type: 'release-store', sessionId: this.sessionId } satisfies AcquisitionRequest);
+        } catch {}
+        releaseAcquisitionWorker(this.worker, this.driverId, this.initialization);
+      } else {
+        this.worker.terminate();
+      }
+    }
     this.resolveCompletion();
     this.queue.length = 0;
     this.borrowed = null;
