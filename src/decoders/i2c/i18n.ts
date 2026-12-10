@@ -33,7 +33,7 @@ export const messages = {
     'decoder.i2c.binary.address-write': 'Address writes',
     'decoder.i2c.binary.data-read': 'Data reads',
     'decoder.i2c.binary.data-write': 'Data writes',
-    'decoder.i2c.name': 'I2C',
+    'decoder.i2c.name': 'I²C',
   },
   'zh-CN': {
     'decoder.i2c.description': '两线同步串行总线',
@@ -67,6 +67,6 @@ export const messages = {
     'decoder.i2c.binary.address-write': '地址写入流',
     'decoder.i2c.binary.data-read': '数据读取流',
     'decoder.i2c.binary.data-write': '数据写入流',
-    'decoder.i2c.name': 'I2C',
+    'decoder.i2c.name': 'I²C',
   },
 } as const satisfies ComponentMessages;

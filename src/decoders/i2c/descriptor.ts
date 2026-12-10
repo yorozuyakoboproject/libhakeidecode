@@ -3,7 +3,7 @@ import type { DecoderDescriptor } from '../../libhakeidecode/types.js';
 export const descriptor: DecoderDescriptor = {
   apiVersion: 3,
   id: 'i2c',
-  name: 'I2C',
+  name: 'I²C',
   longname: 'Inter-Integrated Circuit',
   desc: 'Two-wire synchronous serial bus.',
   inputs: ['logic'],

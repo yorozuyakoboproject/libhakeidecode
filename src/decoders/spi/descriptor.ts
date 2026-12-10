@@ -41,7 +41,7 @@ export const descriptor: DecoderDescriptor = {
     ['other', 'Other', [4]],
   ],
   binary: [
-    ['mosi', 'MOSI words'],
-    ['miso', 'MISO words'],
+    ['miso', 'MISO'],
+    ['mosi', 'MOSI'],
   ],
 };

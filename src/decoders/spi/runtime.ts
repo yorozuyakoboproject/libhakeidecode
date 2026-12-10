@@ -21,7 +21,7 @@ export function createSPIRuntime(context: DecodeRuntimeContext): DecodeRuntime {
           });
       } else if (event.type === OUTPUT_BINARY) {
         const [index, bytes] = event.data as readonly [number, Uint8Array];
-        runtime.addBinary(index === 0 ? 'mosi' : 'miso', bytes);
+        runtime.addBinary(index === 0 ? 'miso' : 'mosi', bytes);
       }
     },
   });

@@ -11,7 +11,7 @@ import type { DecodeFrame } from '../definition.js';
 
 export interface IRNECOptions {
   polarity: 'auto' | 'active-low' | 'active-high';
-  carrier_frequency: number;
+  cd_freq: number;
   extended: 'yes' | 'no';
 }
 export interface IRNECFrame extends DecodeFrame {
@@ -147,9 +147,9 @@ export class IRNECDecoder extends Decoder<IRNECOptions> {
 
   override start(ctx: DecoderContext): void {
     super.start(ctx);
-    this.outProtocol = this.register(OUTPUT_PROTOCOL, 'ir-nec');
+    this.outProtocol = this.register(OUTPUT_PROTOCOL, 'ir_nec');
     this.outAnn = this.register(OUTPUT_ANN);
-    if (!(this.options.carrier_frequency >= 0) || !Number.isFinite(this.options.carrier_frequency))
+    if (!(this.options.cd_freq >= 0) || !Number.isFinite(this.options.cd_freq))
       throw new Error('Invalid IR carrier frequency.');
   }
 
@@ -435,7 +435,7 @@ export class IRNECDecoder extends Decoder<IRNECOptions> {
   }
 
   private consumeRaw(level: number, samples: number, ss: bigint, es: bigint): void {
-    const frequency = this.options.carrier_frequency;
+    const frequency = this.options.cd_freq;
     if (!(frequency > 0)) {
       this.consumeLevelRun(level, samples, ss, es);
       return;

@@ -222,8 +222,8 @@ export class SPIDecoder extends Decoder<SPIOptions> {
     this.transferEnd = annEs;
 
     this.put(ss, this.samplenum, this.outProtocol, ['WORD', mosi, miso, cs, this.wordIndex]);
-    if (mosi !== null) this.put(ss, this.samplenum, this.outBinary, [0, this.binary(mosi)]);
-    if (miso !== null) this.put(ss, this.samplenum, this.outBinary, [1, this.binary(miso)]);
+    if (miso !== null) this.put(ss, this.samplenum, this.outBinary, [0, this.binary(miso)]);
+    if (mosi !== null) this.put(ss, this.samplenum, this.outBinary, [1, this.binary(mosi)]);
     this.wordIndex++;
     this.bits = 0;
     this.mosi = 0;
@@ -461,8 +461,8 @@ class SPIFastEngine implements DecoderEngine<readonly OutputEvent[]> {
     this.transferEnd = annEs;
 
     this.outputs.put(ss, sample, this.outProtocol, ['WORD', mosi, miso, cs, this.wordIndex]);
-    if (mosi !== null) this.outputs.put(ss, sample, this.outBinary, [0, this.binary(mosi)]);
-    if (miso !== null) this.outputs.put(ss, sample, this.outBinary, [1, this.binary(miso)]);
+    if (miso !== null) this.outputs.put(ss, sample, this.outBinary, [0, this.binary(miso)]);
+    if (mosi !== null) this.outputs.put(ss, sample, this.outBinary, [1, this.binary(mosi)]);
     this.wordIndex++;
     this.bits = 0;
     this.mosi = 0;

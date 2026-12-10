@@ -75,7 +75,7 @@ export function* cases({
       channels: { ir: 3 },
       options: {
         polarity: item.polarity,
-        carrier_frequency: item.carrier,
+        cd_freq: item.carrier,
         extended: item.extended ? 'yes' : 'no',
       },
       chunkSamples: [1, 31, 257, 4093],
@@ -104,7 +104,7 @@ export function* cases({
     sampleRate: 10_000,
     startSample: 0n,
     channels: { ir: 0 },
-    options: { polarity: 'active-low', carrier_frequency: 0, extended: 'no' },
+    options: { polarity: 'active-low', cd_freq: 0, extended: 'no' },
     chunkSamples: [4093, 8191, 16381],
     gapMs: 0,
     minimumPayloadBits: required,

@@ -50,8 +50,8 @@ export const component = {
     ],
     primaryOptions: ['cpol', 'cpha', 'bitorder', 'wordsize'],
     binaryOutputs: [
-      { key: 'mosi', label: 'MOSI', labelKey: 'decoder.spi.binary.mosi' },
       { key: 'miso', label: 'MISO', labelKey: 'decoder.spi.binary.miso' },
+      { key: 'mosi', label: 'MOSI', labelKey: 'decoder.spi.binary.mosi' },
     ],
     annotationTexts,
     isErrorClass(classIndex): boolean {

@@ -2,23 +2,23 @@ import type { DecoderDescriptor } from '../../libhakeidecode/types.js';
 
 export const descriptor: DecoderDescriptor = {
   apiVersion: 3,
-  id: 'ir-nec',
+  id: 'ir_nec',
   name: 'IR NEC',
-  longname: 'NEC infrared remote control',
-  desc: 'Pulse-distance infrared remote-control protocol.',
+  longname: 'IR NEC',
+  desc: 'NEC infrared remote control protocol.',
   inputs: ['logic'],
-  outputs: ['ir-nec'],
-  tags: ['Consumer'],
-  channels: [{ id: 'ir', name: 'IR', desc: 'Infrared input or demodulated receiver output' }],
+  outputs: [],
+  tags: ['IR'],
+  channels: [{ id: 'ir', name: 'IR', desc: 'Data line' }],
   options: [
     {
       id: 'polarity',
-      desc: 'Input polarity',
+      desc: 'Polarity',
       default: 'active-low',
       values: ['auto', 'active-low', 'active-high'],
     },
-    { id: 'carrier_frequency', desc: 'Carrier frequency', default: 0, min: 0, required: true },
-    { id: 'extended', desc: 'Extended address', default: 'no', values: ['yes', 'no'] },
+    { id: 'cd_freq', desc: 'Carrier Frequency', default: 0, min: 0, required: true },
+    { id: 'extended', desc: 'Extended NEC Protocol', default: 'no', values: ['yes', 'no'] },
   ],
   annotations: [
     ['bit', 'Bit'],

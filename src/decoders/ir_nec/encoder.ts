@@ -7,7 +7,7 @@ export function createEncoder(config: IRNECCase): WaveformEncoder<IRNECWord> {
   const writer = new PackedWaveformWriter(config),
     bit = config.channels.ir!,
     active = config.options.polarity === 'active-high' ? 1 : 0,
-    carrier = Number(config.options.carrier_frequency);
+    carrier = Number(config.options.cd_freq);
   let seconds = 0,
     samples = 0,
     started = false;
