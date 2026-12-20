@@ -42,7 +42,11 @@ export class RgbLedSpiDecoder extends Decoder<Record<string, never>> {
       if (this.mosiBytes.length < 3) continue;
       const [red, green, blue] = this.mosiBytes as [number, number, number];
       const rgb = (red << 16) | (green << 8) | blue;
-      this.put(this.commandStart ?? ss, es, this.outAnn, [0, [`#${rgb.toString(16).toLowerCase().padStart(6, '0')}`]]);
+      this.put(this.commandStart ?? ss, es, this.outAnn, [
+        0,
+        [`#${rgb.toString(16).toLowerCase().padStart(6, '0')}`],
+        rgb,
+      ]);
       this.mosiBytes = [];
       this.commandStart = null;
     }

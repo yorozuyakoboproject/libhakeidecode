@@ -170,10 +170,12 @@ export class WaveformRenderer {
     y: number;
     offset: number;
     moved: boolean;
+    orderChanged: boolean;
   } | null = null;
   private rowSnapshot: { canvas: HTMLCanvasElement; rects: Map<string, TimelineLayoutRow>; dpr: number } | null = null;
+  private rowSnapshotCanvas: HTMLCanvasElement | null = null;
   private rowMotions = new Map<string, { from: number; to: number; started: number }>();
-  private readonly motionDuration = 200;
+  private readonly motionDuration = 140;
   private pointerId: number | null = null;
   private overviewDrag: { pointerId: number; grabOffsetPx: number } | null = null;
   private timings: number[] = [];
@@ -292,8 +294,8 @@ export class WaveformRenderer {
           y,
           offset: y - row.top,
           moved: false,
+          orderChanged: false,
         };
-        this.schedule();
         return;
       }
       if (x < this.gutter) return;
@@ -333,8 +335,8 @@ export class WaveformRenderer {
       const rect = target.getBoundingClientRect(),
         x = event.clientX - rect.left,
         y = event.clientY - rect.top;
-      this.moveHover(x, y);
       if (this.pointerId === null) {
+        this.moveHover(x, y);
         if (!this.capture) return;
         const scrollEl = this.canvas.parentElement!;
         if (this.rowAt(x, y)) target.style.cursor = 'grab';
@@ -347,17 +349,26 @@ export class WaveformRenderer {
       if (this.pointerId !== event.pointerId) return;
       if (this.rowDrag) {
         this.rowDrag.clientY = event.clientY;
-        this.rowDrag.y = event.clientY - this.canvas.getBoundingClientRect().top;
+        this.rowDrag.y = y;
         if (!this.rowDrag.moved && Math.abs(event.clientY - this.rowDrag.startY) >= 4) {
           this.snapshotRows();
           this.rowDrag.moved = true;
+          this.hoverX = null;
+          this.hoverY = null;
+          this.hoverSample = null;
+          this.hoverSnap = null;
+          this.hideTooltip();
+          this.settingsLayer.style.visibility = 'hidden';
         }
         if (this.rowDrag.moved) {
           target.style.cursor = 'grabbing';
-          this.reorderRow(this.rowDrag.y);
+          this.reorderRow();
           this.schedule();
         }
-      } else if (this.cursorRange) {
+        return;
+      }
+      this.moveHover(x, y);
+      if (this.cursorRange) {
         if (Math.abs(event.clientX - this.cursorRange.startX) >= 3) {
           if (!this.cursorRange.moved && this.cursorRange.placedSecond) {
             this.cursorA = this.cursorSampleAt(this.pointerStart?.x ?? x, this.pointerStart?.y ?? y, event.altKey);
@@ -923,14 +934,21 @@ export class WaveformRenderer {
   private settleRows(): void {
     this.rowSnapshot = null;
     this.rowMotions.clear();
+    if (this.settingsLayer.style.visibility) {
+      this.settingsLayer.style.visibility = '';
+      this.lastButtonsSignature = '';
+    }
   }
   private snapshotRows(): void {
     this.settleRows();
-    this.drawNow();
-    const image = document.createElement('canvas');
-    image.width = this.canvas.width;
-    image.height = this.canvas.height;
-    image.getContext('2d')!.drawImage(this.canvas, 0, 0);
+    if (!this.presentedViewport || !this.frameCanvas.width || !this.frameCanvas.height) this.drawNow();
+    const image = this.rowSnapshotCanvas ?? (this.rowSnapshotCanvas = document.createElement('canvas'));
+    if (image.width !== this.frameCanvas.width) image.width = this.frameCanvas.width;
+    if (image.height !== this.frameCanvas.height) image.height = this.frameCanvas.height;
+    const snapCtx = image.getContext('2d')!;
+    snapCtx.globalCompositeOperation = 'copy';
+    snapCtx.drawImage(this.frameCanvas, 0, 0);
+    snapCtx.globalCompositeOperation = 'source-over';
     this.rowSnapshot = {
       canvas: image,
       rects: new Map(this.rowLayout().map((row) => [rowKey(row.entry), row])),
@@ -950,17 +968,28 @@ export class WaveformRenderer {
     const drag = this.rowDrag!;
     return Math.max(this.waveformTop(), drag.y - drag.offset);
   }
-  private reorderRow(y: number): void {
+  private reorderRow(): void {
     const drag = this.rowDrag;
     if (!drag?.moved) return;
     const rows = this.rowLayout(),
-      others = rows.filter((row) => rowKey(row.entry) !== rowKey(drag.entry));
-    const before = others.find((row) => y < row.top + row.height / 2)?.entry;
+      dragKey = rowKey(drag.entry),
+      others = rows.filter((row) => rowKey(row.entry) !== dragKey);
+    const dragTop = this.floatingTop();
+    let packedTop = this.waveformTop();
+    let before: TimelineRow | undefined;
+    for (const row of others) {
+      if (dragTop < packedTop + row.height / 2) {
+        before = row.entry;
+        break;
+      }
+      packedTop += row.height;
+    }
     const next = moveTimelineRow(this.getRowOrder(), drag.entry, before);
     if (next.every((row, i) => rowKey(row) === rowKey(this.rowOrder[i]))) return;
     const now = performance.now(),
       previous = new Map(rows.map((row) => [rowKey(row.entry), this.motionTop(row, now)]));
     this.rowOrder = next;
+    drag.orderChanged = true;
     const visible = new Set(this.channels);
     this.channels = next.flatMap((row) => (row.kind === 'channel' && visible.has(row.id) ? [row.id] : []));
     const analogVisible = new Set(this.analogChannels);
@@ -975,11 +1004,10 @@ export class WaveformRenderer {
       for (const row of this.rowLayout()) {
         const key = rowKey(row.entry),
           from = previous.get(key)!;
-        if (key === rowKey(drag.entry)) continue;
+        if (key === dragKey) continue;
         if (Math.abs(from - row.top) > 0.1) this.rowMotions.set(key, { from, to: row.top, started: now });
         else this.rowMotions.delete(key);
       }
-    this.onProtocolOrderChange();
     this.schedule();
   }
   private scrollDraggedRow(): boolean {
@@ -993,15 +1021,18 @@ export class WaveformRenderer {
     scroll.scrollTop += amount;
     if (scroll.scrollTop === previous) return false;
     drag.y = drag.clientY - this.canvas.getBoundingClientRect().top;
-    this.reorderRow(drag.y);
+    this.reorderRow();
     return true;
   }
   private finishPointer(target: HTMLCanvasElement): void {
     const measuring = this.draggingCursor;
+    const orderChanged = !!this.rowDrag?.orderChanged;
     if (this.rowDrag?.moved && !this.reducedMotion()) {
       const row = this.rowLayout().find((row) => rowKey(row.entry) === rowKey(this.rowDrag!.entry));
       if (row)
         this.rowMotions.set(rowKey(row.entry), { from: this.floatingTop(), to: row.top, started: performance.now() });
+    } else if (this.rowSnapshot) {
+      this.settleRows();
     }
     this.drag = null;
     this.cursorRange = null;
@@ -1011,6 +1042,7 @@ export class WaveformRenderer {
     this.rowDrag = null;
     this.pointerId = null;
     this.hoverSnap = null;
+    if (orderChanged) this.onProtocolOrderChange();
     if (measuring) {
       this.onChange();
     }
@@ -1256,6 +1288,16 @@ export class WaveformRenderer {
         this.drawNow();
         return;
       }
+      if (
+        this.rowSnapshot &&
+        this.presentedViewport &&
+        this.presentedViewport[0] === this.start &&
+        this.presentedViewport[1] === this.end
+      ) {
+        this.viewRefreshDirty = false;
+        this.drawNow();
+        return;
+      }
       this.refreshView();
     });
   }
@@ -1382,11 +1424,12 @@ export class WaveformRenderer {
           this.schedule();
           return;
         }
+        const dirtyBeforeDraw = this.viewRefreshDirty;
         if (current) {
           this.viewReady = true;
           this.drawNow();
         }
-        if (!current || this.viewRefreshDirty) this.refreshView();
+        if (!current || dirtyBeforeDraw) this.refreshView();
       });
     this.viewRefresh = task;
   }
@@ -1399,7 +1442,8 @@ export class WaveformRenderer {
     }
     const started = performance.now();
     const capture = this.capture;
-    this.width = this.scrollWidth();
+    const draggingSnapshot = !!this.rowSnapshot;
+    if (!draggingSnapshot || !this.width) this.width = this.scrollWidth();
     const scrolling = this.scrollDraggedRow(),
       layout = this.rowLayout();
     const height = Math.max(270, this.waveformTop() + layout.reduce((sum, row) => sum + row.height, 0)),
@@ -1467,7 +1511,7 @@ export class WaveformRenderer {
     ctx.textAlign = 'left';
     const now = performance.now(),
       floating = this.rowDrag?.moved ? rowKey(this.rowDrag.entry) : null;
-    this.updateSettingsButtons(layout, now);
+    if (!draggingSnapshot) this.updateSettingsButtons(layout, now);
     for (const row of layout)
       if (rowKey(row.entry) !== floating) this.drawTimelineRow(ctx, row, this.motionTop(row, now), toX, plotWidth);
     if (floating) {
@@ -1484,26 +1528,27 @@ export class WaveformRenderer {
       ctx.stroke();
       const top = this.floatingTop();
       ctx.save();
-      ctx.shadowColor = this.palette['cursor'];
-      ctx.shadowBlur = 12;
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.22)';
+      ctx.fillRect(6, top + row.height, this.width - 22, 4);
       ctx.fillStyle = this.palette['bg'];
       ctx.fillRect(4, top, this.width - 20, row.height);
-      ctx.shadowBlur = 0;
-      ctx.globalAlpha = 0.94;
+      ctx.globalAlpha = 0.95;
       ctx.translate(4, 0);
       this.drawTimelineRow(ctx, row, top, toX, plotWidth);
       ctx.globalAlpha = 1;
       ctx.strokeStyle = this.palette['cursor'];
-      ctx.lineWidth = 1;
+      ctx.lineWidth = 1.5;
       ctx.strokeRect(0.5, top + 0.5, this.width - 20, row.height - 1);
       ctx.restore();
     }
     this.drawCursor(ctx, height, !this.axisCanvas);
-    this.drawAxis(capture, dpr);
-    this.drawOverview(capture, dpr);
-    this.presentedViewport = [this.start, this.end];
-    this.presentedPlotWidth = plotWidth;
-    this.refreshHover();
+    if (!draggingSnapshot) {
+      this.drawAxis(capture, dpr);
+      this.drawOverview(capture, dpr);
+      this.presentedViewport = [this.start, this.end];
+      this.presentedPlotWidth = plotWidth;
+      this.refreshHover();
+    }
     this.presentFrame();
     const animating = [...this.rowMotions.values()].some((motion) => now - motion.started < this.motionDuration);
     if (animating || scrolling) this.schedule();
@@ -1581,12 +1626,20 @@ export class WaveformRenderer {
         annotation.ss === annotation.es
           ? `@ ${timeLabel(startSec, this.timeResolution())}`
           : `${timeLabel(startSec, this.timeResolution())} · Δ ${timeLabel(durSec)}`;
+      const darkTheme = isDarkColor(this.palette['bg'] ?? '#ffffff');
+      const customStyle = definition.ui.annotationStyle?.(annotation, { darkTheme });
       this.tooltipEl.replaceChildren();
       const head = document.createElement('strong');
       head.textContent = `${protocol.name} · ${rowName}`;
       const body = document.createElement('div');
       body.className = 'wave-tooltip-text';
-      body.textContent = primaryText;
+      if (customStyle?.swatch) {
+        const swatch = document.createElement('span');
+        swatch.className = 'wave-tooltip-swatch';
+        swatch.style.backgroundColor = customStyle.swatch;
+        body.append(swatch);
+      }
+      body.append(document.createTextNode(primaryText));
       const meta = document.createElement('small');
       meta.textContent = detail;
       this.tooltipEl.append(head, body, meta);
@@ -2385,6 +2438,7 @@ export class WaveformRenderer {
         x: number;
         right: number;
         error: boolean;
+        customFill: string;
       }
     >();
     const blocks: Array<{
@@ -2397,6 +2451,8 @@ export class WaveformRenderer {
       merged: boolean;
     }> = [];
     const mergeWidth = dense ? 12 : 5;
+    const styleFn = definition.ui.annotationStyle;
+    const styleContext = { darkTheme };
     for (let i = 0; i < visible.length; i++) {
       const annotation = visible[i]!;
       const mapping = rowOfClass.get(annotation.classIndex);
@@ -2409,8 +2465,9 @@ export class WaveformRenderer {
       const w = instant ? 18 : right - x;
       if (!instant && w < mergeWidth) {
         const error = definition.ui.isErrorClass?.(annotation.classIndex) ?? false;
+        const customFill = error ? '' : (styleFn?.(annotation, styleContext)?.fill ?? '');
         const cell = Math.floor(x);
-        const key = `${mapping.row}:${cell}:${error ? 1 : 0}`;
+        const key = `${mapping.row}:${cell}:${error ? 1 : 0}:${customFill}`;
         const previous = merged.get(key);
         const effRight = right > x + 2 ? right : x + 2;
         if (previous) {
@@ -2425,6 +2482,7 @@ export class WaveformRenderer {
             x,
             right: effRight,
             error,
+            customFill,
           });
         }
       } else {
@@ -2447,13 +2505,20 @@ export class WaveformRenderer {
       x: number;
       right: number;
       error: boolean;
+      customFill: string;
     }> = [];
     if (merged.size) {
       const sortedMerged = [...merged.values()].sort((a, b) => a.row - b.row || a.x - b.x);
       for (let i = 0; i < sortedMerged.length; i++) {
         const block = sortedMerged[i]!;
         const previous = compact.at(-1);
-        if (previous && previous.row === block.row && previous.error === block.error && block.x <= previous.right + 1.5)
+        if (
+          previous &&
+          previous.row === block.row &&
+          previous.error === block.error &&
+          previous.customFill === block.customFill &&
+          block.x <= previous.right + 1.5
+        )
           previous.right = Math.max(previous.right, block.right);
         else compact.push(block);
       }
@@ -2463,7 +2528,6 @@ export class WaveformRenderer {
       blockHeight = Math.max(6, rowHeight - 6),
       alpha = protocol.id === this.selectedProtocolId ? 0.95 : 0.85;
     if (compact.length) {
-      ctx.globalAlpha = alpha;
       for (let i = 0; i < compact.length; i++) {
         const block = compact[i]!;
         const y = annY + mainHeight + block.row * rowHeight + 2;
@@ -2473,7 +2537,10 @@ export class WaveformRenderer {
               border: darkTheme ? '#fca5a5' : '#b91c1c',
               text: '#ffffff',
             }
-          : protocolTrackColor(protocol.color, block.rowIndex, block.classOffset, darkTheme);
+          : block.customFill
+            ? { fill: block.customFill, border: block.customFill, text: '#ffffff' }
+            : protocolTrackColor(protocol.color, block.rowIndex, block.classOffset, darkTheme);
+        ctx.globalAlpha = block.customFill ? 1 : alpha;
         ctx.fillStyle = style.fill;
         ctx.fillRect(block.x, y, Math.max(2, block.right - block.x), blockHeight);
       }
@@ -2485,13 +2552,21 @@ export class WaveformRenderer {
       const y = annY + mainHeight + row * rowHeight + 2,
         middle = y + blockHeight / 2,
         error = definition.ui.isErrorClass?.(annotation.classIndex) ?? false;
-      const style = error
+      const customStyle = error ? undefined : styleFn?.(annotation, styleContext);
+      const baseStyle = error
         ? {
             fill: this.palette['annotation-error'] ?? '#ef4444',
             border: darkTheme ? '#fca5a5' : '#b91c1c',
             text: '#ffffff',
           }
         : protocolTrackColor(protocol.color, rowIndex, classOffset, darkTheme);
+      const style = customStyle
+        ? {
+            fill: customStyle.fill,
+            border: customStyle.border ?? baseStyle.border,
+            text: customStyle.text ?? contrastTextForHex(customStyle.fill),
+          }
+        : baseStyle;
       const texts =
         definition.ui.annotationTexts?.(annotation, {
           sampleRate,
@@ -2499,7 +2574,7 @@ export class WaveformRenderer {
           text: (key, fallback) => (hasMessage(key) ? t(key) : fallback),
         }) ?? annotation.texts;
 
-      ctx.globalAlpha = alpha;
+      ctx.globalAlpha = customStyle?.swatch ? 1 : alpha;
       if (annotation.ss === annotation.es) {
         // PulseView draw_instant: centered rounded pill (START, Repeated START, STOP)
         ctx.font = '11px system-ui, sans-serif';
@@ -2539,6 +2614,13 @@ export class WaveformRenderer {
       ctx.lineTo(x + leftTab, y + blockHeight);
       ctx.closePath();
       ctx.fill();
+      if (customStyle?.accentStripe && w >= 6) {
+        ctx.save();
+        ctx.clip();
+        ctx.fillStyle = customStyle.accentStripe;
+        ctx.fillRect(x, y + blockHeight - 3, w, 3);
+        ctx.restore();
+      }
       if (w >= 4) {
         ctx.lineWidth = 1;
         ctx.stroke();

@@ -113,6 +113,16 @@ export interface AnnotationTextContext {
   readonly decimals: number;
   text(key: string, fallback: string): string;
 }
+export interface AnnotationStyleContext {
+  readonly darkTheme: boolean;
+}
+export interface AnnotationStyle {
+  readonly fill: string;
+  readonly border?: string;
+  readonly text?: string;
+  readonly swatch?: string;
+  readonly accentStripe?: string;
+}
 export interface DecoderUiDefinition {
   readonly description?: string;
   readonly descriptionKey?: string;
@@ -125,6 +135,7 @@ export interface DecoderUiDefinition {
   readonly binaryOutputs?: readonly DecoderBinaryDefinition[];
   summary?(result: DecodeResultSummary, decimals: number, text: (key: string, fallback: string) => string): string;
   annotationTexts?(annotation: Annotation, context: AnnotationTextContext): readonly string[];
+  annotationStyle?(annotation: Annotation, context: AnnotationStyleContext): AnnotationStyle | undefined;
   isErrorClass?(classIndex: number): boolean;
 }
 export interface DecoderDefinition {

@@ -8,7 +8,11 @@ export function createEncoder(config: Ws281xCase): WaveformEncoder<WsPixel> {
   const channel = config.channels.din!;
   const wireorder = [...String(config.options.wireorder).toLowerCase()];
   const resetSamples = Math.round(config.sampleRate * 50e-6) + 16;
-  const timing = config.bitTiming ?? { zeroHigh: 2, oneHigh: 3, period: 5 };
+  const minHigh = Math.ceil((config.sampleRate * 580) / 1_000_000_000);
+  const zeroHigh = Math.max(1, Math.min(minHigh - 1, Math.round(config.sampleRate * 400e-9)));
+  const oneHigh = Math.max(minHigh, Math.round(config.sampleRate * 800e-9));
+  const period = Math.max(oneHigh + 1, Math.round(config.sampleRate * 1250e-9));
+  const timing = config.bitTiming ?? { zeroHigh, oneHigh, period };
   let started = false;
   function* level(value: number, samples: number): Iterable<SignalWindow> {
     yield* writer.write(value << channel, samples);

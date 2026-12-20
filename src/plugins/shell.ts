@@ -16,6 +16,7 @@ export interface ShellPageSpec {
 export interface ShellService {
   registerPage(spec: ShellPageSpec): () => void;
   navigate(route: string): void;
+  setPageBadge?(pageId: string, count: number, title?: string): void;
   readonly activeRoute: string;
 }
 
@@ -24,6 +25,7 @@ interface MountedPage {
   readonly container: HTMLDivElement;
   readonly headerSlot: HTMLDivElement;
   readonly navButton: HTMLButtonElement;
+  readonly badgeEl: HTMLSpanElement;
   readonly dispose?: () => void;
 }
 
@@ -137,6 +139,21 @@ export const shellPlugin: BuiltinPluginDefinition = {
           if (location.hash !== nextHash) location.hash = nextHash;
           activateRoute(normalized);
         },
+        setPageBadge(pageId: string, count: number, title?: string) {
+          const page = pages.get(pageId);
+          if (!page) return;
+          if (count > 0) {
+            page.badgeEl.textContent = count > 99 ? '99+' : String(count);
+            page.badgeEl.hidden = false;
+            page.navButton.classList.add('has-badge');
+            if (title) page.navButton.title = title;
+          } else {
+            page.badgeEl.textContent = '';
+            page.badgeEl.hidden = true;
+            page.navButton.classList.remove('has-badge');
+            page.navButton.removeAttribute('title');
+          }
+        },
         registerPage(spec: ShellPageSpec) {
           if (pages.has(spec.id)) throw new Error(`Duplicate shell page id: ${spec.id}`);
           const container = document.createElement('div');
@@ -153,12 +170,17 @@ export const shellPlugin: BuiltinPluginDefinition = {
           navButton.type = 'button';
           navButton.className = 'nav-tab';
           navButton.dataset.pageRoute = spec.route;
+          const labelSpan = document.createElement('span');
           if (spec.labelKey && hasMessage(spec.labelKey)) {
-            navButton.dataset.i18n = spec.labelKey;
-            navButton.textContent = t(spec.labelKey);
+            labelSpan.dataset.i18n = spec.labelKey;
+            labelSpan.textContent = t(spec.labelKey);
           } else {
-            navButton.textContent = spec.label;
+            labelSpan.textContent = spec.label;
           }
+          const badgeEl = document.createElement('span');
+          badgeEl.className = 'nav-tab-badge';
+          badgeEl.hidden = true;
+          navButton.append(labelSpan, badgeEl);
           navButton.addEventListener('click', () => shell.navigate(spec.route));
 
           headerSlots.append(headerSlot);
@@ -174,7 +196,7 @@ export const shellPlugin: BuiltinPluginDefinition = {
             throw error;
           }
 
-          pages.set(spec.id, { spec, container, headerSlot, navButton, dispose });
+          pages.set(spec.id, { spec, container, headerSlot, navButton, badgeEl, dispose });
           syncNav();
           activateRoute(currentRoute);
 

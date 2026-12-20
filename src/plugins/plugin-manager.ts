@@ -21,6 +21,27 @@ type ManagerTab = 'installed' | 'discover';
 type FilterKind = 'all' | 'core' | 'decoder' | 'driver' | 'installed';
 type MarketKindFilter = 'all' | PluginKind;
 type MarketTierFilter = 'all' | RegistryTier;
+interface PluginUpdateCandidate {
+  readonly installed: PluginInfo;
+  readonly entry: RegistryPluginEntry;
+}
+
+const DISMISSED_UPDATES_KEY = 'hakei.dismissedPluginUpdates.v1';
+
+function readDismissedUpdates(): string {
+  try {
+    return sessionStorage.getItem(DISMISSED_UPDATES_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function writeDismissedUpdates(signature: string): void {
+  try {
+    if (signature) sessionStorage.setItem(DISMISSED_UPDATES_KEY, signature);
+    else sessionStorage.removeItem(DISMISSED_UPDATES_KEY);
+  } catch {}
+}
 
 function downloadText(filename: string, content: string): void {
   const blob = new Blob([content], { type: 'text/javascript;charset=utf-8' });
@@ -73,12 +94,20 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
       const shell = ctx.services.shell as ShellService;
       const host = ctx.services.host as HostService;
 
+      let syncUpdateNotice: () => void = () => {};
+
       const unregister = shell.registerPage({
         id: 'plugins',
         route: 'plugins',
         labelKey: 'nav.plugins',
         label: 'Plugins',
         order: 20,
+        onActivate() {
+          syncUpdateNotice();
+        },
+        onDeactivate() {
+          syncUpdateNotice();
+        },
         mount(container) {
           let activeTab: ManagerTab = 'installed';
           let activeFilter: FilterKind = 'all';
@@ -86,6 +115,8 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
           let statusText = '';
           let statusIsError = false;
           let busy = false;
+          let updatingFromToast = false;
+          let dismissedSignature = readDismissedUpdates();
 
           let marketInitialized = false;
           let marketLoading = false;
@@ -95,7 +126,16 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
           let sources: RegistrySource[] = defaultRegistrySources();
           let sourceResults = new Map<string, SourceFetchResult>();
           let fetchController: AbortController | null = null;
+          let updateCheckTimer: ReturnType<typeof setTimeout> | null = null;
           let disposed = false;
+
+          const updateToast = document.createElement('aside');
+          updateToast.id = 'plugin-update-toast';
+          updateToast.className = 'plugin-update-toast';
+          updateToast.setAttribute('role', 'status');
+          updateToast.setAttribute('aria-live', 'polite');
+          updateToast.hidden = true;
+          document.body.append(updateToast);
 
           container.innerHTML = `
             <div class="plugins-view">
@@ -117,6 +157,7 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
               <div id="plugin-status-message" class="message" role="status" hidden></div>
 
               <section id="plugin-installed-pane" class="plugins-pane">
+                <div id="plugin-updates-banner" class="plugin-updates-banner" hidden></div>
                 <section class="plugins-upload-card">
                   <div id="plugin-dropzone" class="plugin-dropzone" role="button" tabindex="0">
                     <input id="plugin-file-input" type="file" accept=".zip,.js,.mjs" hidden />
@@ -190,6 +231,7 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
           const urlForm = container.querySelector<HTMLFormElement>('#plugin-url-form')!;
           const urlInput = container.querySelector<HTMLInputElement>('#plugin-url-input')!;
           const statusEl = container.querySelector<HTMLElement>('#plugin-status-message')!;
+          const updatesBannerEl = container.querySelector<HTMLElement>('#plugin-updates-banner')!;
           const searchInput = container.querySelector<HTMLInputElement>('#plugin-search')!;
           const filtersEl = container.querySelector<HTMLElement>('#plugin-filters')!;
           const countEl = container.querySelector<HTMLElement>('#plugin-count')!;
@@ -249,6 +291,132 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
               }
             }
             return [...seen.values()];
+          };
+
+          const collectAvailableUpdates = (installedPlugins: readonly PluginInfo[]): PluginUpdateCandidate[] => {
+            const entries = collectMarketEntries();
+            if (!entries.length) return [];
+            const installedById = new Map(installedPlugins.map((item) => [item.id, item]));
+            const updates: PluginUpdateCandidate[] = [];
+            for (const entry of entries) {
+              const installed = installedById.get(entry.id);
+              if (!installed || installed.source === 'builtin') continue;
+              if (compareVersions(entry.version, installed.version) > 0) {
+                updates.push({ installed, entry });
+              }
+            }
+            return updates;
+          };
+
+          const updateAllPlugins = async (updates: readonly PluginUpdateCandidate[], fromToast = false) => {
+            if (!updates.length) return;
+            updatingFromToast = fromToast;
+            try {
+              await runAction(async () => {
+                let updated = 0;
+                for (const item of updates) {
+                  await installMarketplacePlugin(host, item.entry);
+                  updated++;
+                }
+                setStatus(t('plugins.update.done', { count: updated }));
+              });
+            } finally {
+              updatingFromToast = false;
+              renderUpdateChrome(host.list());
+            }
+          };
+
+          const renderUpdateChrome = (all: readonly PluginInfo[]) => {
+            const updates = collectAvailableUpdates(all);
+            const summaryNames = updates
+              .map(
+                (item) => `${localizedPluginName(item.installed)} v${item.installed.version} → v${item.entry.version}`,
+              )
+              .join('\n');
+            shell.setPageBadge?.('plugins', updates.length, summaryNames || undefined);
+
+            const signature = updates
+              .map((item) => `${item.installed.id}@${item.entry.version}`)
+              .sort()
+              .join(',');
+            const shouldShowToast =
+              updates.length > 0 && shell.activeRoute !== 'plugins' && signature !== dismissedSignature;
+
+            updateToast.hidden = !shouldShowToast;
+            if (!shouldShowToast) {
+              if (updateToast.childElementCount) updateToast.replaceChildren();
+              return;
+            }
+
+            const first = updates[0]!;
+            const headline =
+              updates.length === 1
+                ? t('plugins.update.availableSingle')
+                : t('plugins.update.availableMulti', { count: updates.length });
+            const detail =
+              updates.length === 1
+                ? `${localizedPluginName(first.installed)}  v${first.installed.version} → v${first.entry.version}`
+                : updates.map((item) => `${localizedPluginName(item.installed)} v${item.entry.version}`).join(' · ');
+
+            updateToast.replaceChildren();
+            const dot = document.createElement('span');
+            dot.className = 'plugin-update-dot';
+            dot.setAttribute('aria-hidden', 'true');
+
+            const body = document.createElement('div');
+            body.className = 'plugin-update-toast-body';
+            const titleEl = document.createElement('strong');
+            titleEl.textContent = headline;
+            const detailEl = document.createElement('span');
+            detailEl.textContent = detail;
+            detailEl.title = detail;
+            body.append(titleEl, detailEl);
+
+            const actions = document.createElement('div');
+            actions.className = 'plugin-update-toast-actions';
+
+            const upgradeBtn = document.createElement('button');
+            upgradeBtn.type = 'button';
+            upgradeBtn.className = 'button compact primary';
+            upgradeBtn.disabled = busy || updatingFromToast;
+            upgradeBtn.textContent =
+              busy || updatingFromToast
+                ? t('plugins.update.updating')
+                : t(updates.length === 1 ? 'plugins.update.now' : 'plugins.update.all');
+            upgradeBtn.addEventListener('click', () => {
+              void updateAllPlugins(updates, true);
+            });
+
+            const viewBtn = document.createElement('button');
+            viewBtn.type = 'button';
+            viewBtn.className = 'button compact';
+            viewBtn.disabled = busy;
+            viewBtn.textContent = t('plugins.update.view');
+            viewBtn.addEventListener('click', () => {
+              activeTab = 'installed';
+              activeFilter = 'installed';
+              shell.navigate('plugins');
+              render();
+            });
+
+            const dismissBtn = document.createElement('button');
+            dismissBtn.type = 'button';
+            dismissBtn.className = 'icon-button plugin-update-dismiss';
+            dismissBtn.textContent = '×';
+            dismissBtn.title = t('plugins.update.dismiss');
+            dismissBtn.setAttribute('aria-label', t('plugins.update.dismiss'));
+            dismissBtn.addEventListener('click', () => {
+              dismissedSignature = signature;
+              writeDismissedUpdates(signature);
+              updateToast.hidden = true;
+            });
+
+            actions.append(upgradeBtn, viewBtn, dismissBtn);
+            updateToast.append(dot, body, actions);
+          };
+
+          syncUpdateNotice = () => {
+            if (!disposed) renderUpdateChrome(host.list());
           };
 
           const refreshMarketplace = async () => {
@@ -403,6 +571,38 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
           };
 
           const renderInstalled = (all: readonly PluginInfo[]) => {
+            const updates = collectAvailableUpdates(all);
+            const updateById = new Map(updates.map((item) => [item.installed.id, item.entry]));
+
+            updatesBannerEl.hidden = updates.length === 0;
+            updatesBannerEl.replaceChildren();
+            if (updates.length > 0) {
+              const info = document.createElement('div');
+              info.className = 'plugin-updates-banner-info';
+              const dot = document.createElement('span');
+              dot.className = 'plugin-update-dot';
+              dot.setAttribute('aria-hidden', 'true');
+              const text = document.createElement('span');
+              const headline =
+                updates.length === 1
+                  ? `${t('plugins.update.availableSingle')}: ${localizedPluginName(updates[0]!.installed)} v${updates[0]!.installed.version} → v${updates[0]!.entry.version}`
+                  : t('plugins.update.availableMulti', { count: updates.length });
+              text.textContent = headline;
+              info.append(dot, text);
+
+              const updateAllBtn = document.createElement('button');
+              updateAllBtn.type = 'button';
+              updateAllBtn.className = 'button compact primary';
+              updateAllBtn.disabled = busy;
+              updateAllBtn.textContent = busy
+                ? t('plugins.update.updating')
+                : t(updates.length === 1 ? 'plugins.update.now' : 'plugins.update.all');
+              updateAllBtn.addEventListener('click', () => {
+                void updateAllPlugins(updates, false);
+              });
+              updatesBannerEl.append(info, updateAllBtn);
+            }
+
             const filterSpecs: Array<{ id: FilterKind; key: MessageKey }> = [
               { id: 'all', key: 'plugins.filter.all' },
               { id: 'core', key: 'plugins.filter.core' },
@@ -440,8 +640,9 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
             cardsEl.replaceChildren();
 
             for (const plugin of filtered) {
+              const availableUpdate = updateById.get(plugin.id);
               const card = document.createElement('article');
-              card.className = `plugin-card status-${plugin.status}`;
+              card.className = `plugin-card status-${plugin.status}` + (availableUpdate ? ' has-update' : '');
               card.dataset.pluginId = plugin.id;
 
               const main = document.createElement('div');
@@ -453,7 +654,9 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
               const idBadge = document.createElement('code');
               idBadge.textContent = plugin.id;
               const version = document.createElement('small');
-              version.textContent = `v${plugin.version}`;
+              version.textContent = availableUpdate
+                ? `v${plugin.version} → v${availableUpdate.version}`
+                : `v${plugin.version}`;
               top.append(name, idBadge, version);
 
               const badges = document.createElement('div');
@@ -468,6 +671,12 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
               statusBadge.className = `plugin-badge status-${plugin.status}`;
               statusBadge.textContent = t(`plugins.status.${plugin.status}` as MessageKey);
               badges.append(kindBadge, sourceBadge, statusBadge);
+              if (availableUpdate) {
+                const updateBadge = document.createElement('span');
+                updateBadge.className = 'plugin-badge status-update';
+                updateBadge.textContent = t('plugins.update.badge', { version: `v${availableUpdate.version}` });
+                badges.append(updateBadge);
+              }
 
               main.append(top, badges);
               if (plugin.description) {
@@ -485,6 +694,20 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
 
               const actions = document.createElement('div');
               actions.className = 'plugin-card-actions';
+              if (availableUpdate) {
+                const upgradeBtn = document.createElement('button');
+                upgradeBtn.type = 'button';
+                upgradeBtn.className = 'button compact primary';
+                upgradeBtn.disabled = busy;
+                upgradeBtn.textContent = t('plugins.market.update', { version: `v${availableUpdate.version}` });
+                upgradeBtn.addEventListener('click', () => {
+                  void runAction(async () => {
+                    const result = await installMarketplacePlugin(host, availableUpdate);
+                    setStatus(t('plugins.installedOk', { name: `${result.name} (${result.id})` }));
+                  });
+                });
+                actions.append(upgradeBtn);
+              }
               const toggle = document.createElement('button');
               toggle.type = 'button';
               toggle.className = plugin.enabled ? 'button compact' : 'button compact primary';
@@ -824,6 +1047,7 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
 
             if (isInstalled) renderInstalled(all);
             else renderDiscover(all);
+            renderUpdateChrome(all);
 
             statusEl.textContent = statusText;
             statusEl.hidden = !statusText;
@@ -832,16 +1056,36 @@ export const pluginManagerPlugin: BuiltinPluginDefinition = {
             translateDOM(container);
           };
 
-          const unsubHost = host.subscribe(render);
+          const scheduleBackgroundUpdateCheck = () => {
+            if (disposed || marketInitialized || updateCheckTimer !== null) return;
+            if (!host.list().some((plugin) => plugin.source !== 'builtin')) return;
+            updateCheckTimer = setTimeout(() => {
+              updateCheckTimer = null;
+              if (!disposed && !marketInitialized) void ensureMarketLoaded();
+            }, 1800);
+          };
+
+          const unsubHost = host.subscribe(() => {
+            render();
+            scheduleBackgroundUpdateCheck();
+          });
           const onLocale = () => render();
           window.addEventListener('hakei:localechange', onLocale);
           render();
+          scheduleBackgroundUpdateCheck();
 
           return () => {
             disposed = true;
+            if (updateCheckTimer !== null) {
+              clearTimeout(updateCheckTimer);
+              updateCheckTimer = null;
+            }
             fetchController?.abort();
             unsubHost();
             window.removeEventListener('hakei:localechange', onLocale);
+            shell.setPageBadge?.('plugins', 0);
+            updateToast.remove();
+            syncUpdateNotice = () => {};
           };
         },
       });

@@ -76,15 +76,29 @@ function formatStableNumber(value: number): string {
 
 function formatStableDuration(seconds: number): string {
   if (!Number.isFinite(seconds)) return '—';
+  const sign = seconds < 0 ? '-' : '';
+  const abs = Math.abs(seconds);
+  if (abs >= 59.95) {
+    if (abs >= 3599.5) {
+      const totalSec = Math.round(abs);
+      const hours = Math.floor(totalSec / 3600);
+      const minutes = Math.floor((totalSec % 3600) / 60);
+      const secs = totalSec % 60;
+      return `${sign}${hours}h ${String(minutes).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+    }
+    const totalTenths = Math.round(abs * 10);
+    const minutes = Math.floor(totalTenths / 600);
+    const secs = (totalTenths % 600) / 10;
+    return `${sign}${minutes}m ${secs.toFixed(1).padStart(4, '0')}s`;
+  }
   const units = [
-    [60, 'min'],
     [1, 's'],
     [1e-3, 'ms'],
     [1e-6, 'µs'],
     [1e-9, 'ns'],
   ] as const;
-  const [scale, unit] = units.find(([factor]) => Math.abs(seconds) >= factor) ?? (seconds ? units[4] : units[1]);
-  return `${formatStableNumber(seconds / scale)} ${unit}`;
+  const [scale, unit] = units.find(([factor]) => abs >= factor) ?? (abs ? units[3] : units[0]);
+  return `${sign}${formatStableNumber(abs / scale)} ${unit}`;
 }
 
 function formatStableCount(value: number | bigint): string {
@@ -1513,7 +1527,7 @@ export class AnalyzerApp {
         queue.push(parent);
       }
       for (const child of this.downstreamOf(protocol.id)) {
-        if (included.has(child)) continue;
+        if (included.has(child) || !this.isRunnable(child)) continue;
         included.add(child);
         queue.push(child);
       }
@@ -2221,6 +2235,14 @@ export class AnalyzerApp {
     };
     return definition.ui.inputRequirement === 'any' ? mapped.some(usable) : definition.ui.inputs.every(usable);
   }
+  private isRunnable(protocol: ProtocolInstance, visiting = new Set<string>()): boolean {
+    if (visiting.has(protocol.id)) return false;
+    if (!this.hasInput(protocol)) return false;
+    visiting.add(protocol.id);
+    const ok = this.protocolParents(protocol).every((parent) => this.isRunnable(parent, visiting));
+    visiting.delete(protocol.id);
+    return ok;
+  }
   private missingInputError(protocol: ProtocolSettings): UIError {
     const missingProtocol = decoderDefinition(protocol.decoder).ui.inputs.some((input) => {
       if (input.kind !== 'protocol') return false;
@@ -2243,8 +2265,20 @@ export class AnalyzerApp {
     )
       return;
     this.commitForm();
-    if (!this.hasInput(this.selectedProtocol)) {
-      this.showMessage(this.missingInputError(this.selectedProtocol), true);
+    if (!this.isRunnable(this.selectedProtocol)) {
+      const affected = [this.selectedProtocol, ...this.downstreamOf(this.selectedProtocol.id)];
+      for (const protocol of affected) {
+        if (protocol.liveSession) {
+          protocol.client.cancel();
+          protocol.liveSession = undefined;
+        }
+        this.clearProtocol(protocol);
+        protocol.state = 'ready';
+        protocol.error = null;
+      }
+      this.showMessage('');
+      this.updateDecodeSummary();
+      this.renderer.schedule();
       return;
     }
     if (this.captureAbort) {
@@ -2272,12 +2306,14 @@ export class AnalyzerApp {
       (!capture.store.length && !capture.sharedSource)
     )
       return;
-    const allLive = this.protocols.every(
+    const runnable = this.protocols.filter((protocol) => this.isRunnable(protocol));
+    if (!runnable.length) return;
+    const allLive = runnable.every(
       (protocol) => protocol.liveSession || (capture.acquisition?.mode === 'continuous' && protocol.state === 'error'),
     );
     if (allLive) {
       const seen = new Set<LiveDecodeSession | LiveDecodeGraphSession>();
-      for (const protocol of this.protocols) {
+      for (const protocol of runnable) {
         const session = protocol.liveSession;
         if (!session || seen.has(session)) continue;
         seen.add(session);
@@ -2297,7 +2333,7 @@ export class AnalyzerApp {
     let started = false;
     let groups: ProtocolGraphGroup[];
     try {
-      groups = this.graphGroups(this.protocols);
+      groups = this.graphGroups(runnable);
     } catch (error) {
       this.showMessage(errorLabel(error), true);
       return;
@@ -2536,17 +2572,21 @@ export class AnalyzerApp {
       ...protocols,
       ...this.protocols.filter((p) => !protocols.includes(p) && (p.state === 'ready' || p.state === 'cancelled')),
     ];
-    const incomplete = candidates.find((protocol) => !this.hasInput(protocol));
-    if (incomplete) {
-      this.setStatus('ready', 'status.ready');
-      this.updateDecodeSummary();
-      this.showMessage(`${incomplete.name}: ${errorLabel(this.missingInputError(incomplete))}`, true);
-      return;
+    const pending: ProtocolInstance[] = [];
+    let clearedUnmapped = false;
+    for (const protocol of candidates) {
+      if (this.isRunnable(protocol)) pending.push(protocol);
+      else {
+        this.clearProtocol(protocol);
+        protocol.state = 'ready';
+        protocol.error = null;
+        clearedUnmapped = true;
+      }
     }
-    const pending = candidates;
     if (!pending.length) {
       this.setStatus('ready', 'status.ready');
       this.updateDecodeSummary();
+      if (clearedUnmapped) this.renderer.schedule();
       this.showCaptureOutcome();
       return;
     }

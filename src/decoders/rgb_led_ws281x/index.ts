@@ -102,7 +102,11 @@ export class RgbLedWs281xDecoder extends Decoder<Ws281xOptions> {
 
     for (const component of components)
       this.put(component.ss, component.es, this.outAnn, [component.classIndex, [component.text]]);
-    if (rgbText) this.put(packetStart, packetEnd, this.outAnn, [ANN_RGB, [rgbText]]);
+    const packedColor =
+      white === null
+        ? (red << 16) | (green << 8) | blue
+        : 0x1_0000_0000 + white * 0x100_0000 + ((red << 16) | (green << 8) | blue);
+    if (rgbText) this.put(packetStart, packetEnd, this.outAnn, [ANN_RGB, [rgbText], packedColor]);
     this.bits = [];
   }
 

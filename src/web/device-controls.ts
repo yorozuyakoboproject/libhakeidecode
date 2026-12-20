@@ -721,12 +721,15 @@ export class DeviceControls {
     const minimum = Math.min(...counts.map(Number)) / configuration.sampleRate;
     const maximum = Math.max(...counts.map(Number)) / configuration.sampleRate;
     const selected = this.durationSeconds ?? seconds;
-    const durationChoices = new Set([minimum, maximum, selected]);
-    for (let exponent = -9; exponent <= Math.ceil(Math.log10(maximum)); exponent++)
+    const durationChoices = new Set<number>([minimum, selected]);
+    if (cap.kind === 'list' || maximum <= 86400) durationChoices.add(maximum);
+    for (let exponent = -9; exponent <= 1; exponent++)
       for (const multiplier of [1, 2, 5]) {
         const value = Number((multiplier * 10 ** exponent).toPrecision(12));
-        if (value >= minimum && value <= maximum) durationChoices.add(value);
+        if (value >= minimum && value <= maximum && value < 30) durationChoices.add(value);
       }
+    for (const value of [30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 43200, 86400])
+      if (value >= minimum && value <= maximum) durationChoices.add(value);
     const sortedDurations = [...durationChoices].sort((a, b) => a - b);
 
     const syncOptions = (
